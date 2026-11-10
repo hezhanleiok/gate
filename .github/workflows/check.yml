@@ -5,9 +5,11 @@ name: VPN Gate Node Check
 #
 # on:
 #   schedule:
-#     - cron: '*/30 * * * *'
+#     - cron: '	0 0 * * *'
 
 on:
+  schedule:
+    - cron: '0 0 * * *' # 每天 0 点（午夜）跑一次
   workflow_dispatch:
     inputs:
       max_nodes:

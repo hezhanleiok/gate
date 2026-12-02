@@ -51,14 +51,30 @@ DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
-DEFAULT_OPTIMAL_API = "https://cf.090227.xyz/cu"
+DEFAULT_OPTIMAL_API = ""
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
 # 静态优选域名池（可用 EDGE_HOSTS 整体覆盖）
 DEFAULT_EDGE_HOSTS = [
-    "",
+    "159.195.112.41:443",
+    "52.76.68.185:443",
+    "159.195.217.207:443",
+    "139.180.140.55:443",
+    "52.69.216.117:443",
+    "104.18.17.82:443",
+    "104.26.10.39:443",
+    "104.26.14.148:443",
+    "104.21.47.110:443",
+    "104.18.31.133:443",
+    "172.67.73.203:443",
+    "64.176.35.237:443",
+    "104.21.33.12:443",
+    "104.18.31.44:443",
+    "172.67.74.102:443",
+    "18.179.236.143:443",
+    "104.20.29.222:443",
 ]
 
 DATA_CENTER_ORG_KEYWORDS = [

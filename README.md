@@ -1,6 +1,6 @@
 # gate
 
-自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，并用 Cloudflare Worker 实测出口 IP，最后把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
+自动检测 [VPN Gate](https://www.vpngate.net/) 的 **SSTP(TCP)** 节点可用性，用 Cloudflare Worker 实测出口 IP，并把结果发布到 GitHub Pages，供 edgetunnel 之类的项目当作「自定义优选 IP / 订阅」使用。
 
 > 这是一个模板仓库：**你只需要 Fork、添加一个 Secret、手动跑一次**，不需要改代码。
 
@@ -8,11 +8,13 @@
 
 ## 特性
 
-- 只用 VPN Gate 的 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测
-- Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟
-- 检测结果自动按国家/地区归类，住宅出口优先
-- 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
-- 源站失败自动回退镜像；检测整体失败时**拒绝发布**，不会用空结果覆盖你上一份订阅
+- 多源候选：VPN Gate 官方 API / 镜像 / 上一轮候选池 / 社区 fork 的节点池，覆盖量远大于单轮 API
+- 只用 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测，支持多个检测 Worker 轮换
+- Cloudflare Worker 返回真实出口 IP、ASN、机房/住宅属性、延迟
+- 住宅/机房判定用**多信号投票**（Worker 标记 + ip-api 的 hosting/proxy + 机房 ASN 表 + 运营商关键字），并给出置信度
+- 入口池只保留 Cloudflare 网段，避免把订阅指向已经不可用的主机
+- 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、候选池（`pool.json`）和 4 份订阅文件
+- 源站失败自动回退镜像；检测整体失败或成功率异常时**拒绝发布**，不会用空结果覆盖上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
 
 ## 架构
@@ -22,10 +24,12 @@ GitHub Actions (手动或 cron)
         │
         ├─ 抓取 VPN Gate API（失败回退 GitHub 镜像）
         ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
-        ├─ 去重 + 按 Ping 预排序 +（可选）截断
+        ├─ 读回上一轮候选池 + 拉取社区 fork 的 data.json（只用于发现候选）
+        ├─ 合并进候选池 → 按「近期可用 / 官方新节点 / 从没测过 / 可重试」排序
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port
-        ├─ 合并静态优选域名 + 优选 API 端点
-        └─ 生成 public/{data.json,index.html,nodes.txt}
+        ├─ 多信号判定住宅 / 机房 / 未知，按稳定性与延迟排序
+        ├─ 过滤 Cloudflare 入口池（静态池 + 优选 API）
+        └─ 生成 public/{data.json,pool.json,index.html,nodes*.txt}
                     │
                     └─ GitHub Pages → nodes.txt 作为 edgetunnel 的「自定义优选 IP」
 ```
@@ -43,19 +47,19 @@ GitHub Actions (手动或 cron)
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
 5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## 自动更新（可选）
+## 自动更新
 
-模板默认**不配置定时任务**，避免给你的仓库带来意外消耗。需要自动更新时，在 `.github/workflows/check.yml` 里取消注释：
+模板默认 **每 2 小时** 运行一次（`18 */2 * * *`）。想改成别的频率，编辑 `.github/workflows/check.yml` 里的 cron：
 
 ```yaml
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '18 */2 * * *'
 ```
 
 注意事项：
 
-- GitHub 的定时任务最小间隔约 5 分钟，但实际通常会延迟几分钟，不保证准点。
+- GitHub 的定时任务最小间隔约 5 分钟，但实际通常会延迟几分钟，不保证准点；把间隔压到 5 分钟并不会真的 5 分钟跑一次。
 - 仓库连续 60 天没有提交，定时任务会被 GitHub 自动停用。
 - 需要固定时间就写 UTC 时间，例如北京时间 08:00 = `0 0 * * *`。
 
@@ -63,22 +67,46 @@ on:
 
 全部通过环境变量传入，工作流里已经处理好常用的几个。
 
+### 检测与发布
+
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
+| `CHECK_WORKERS` | 无 | 多个检测地址，逗号分隔（完整前缀或 host 均可）。按节点主机名哈希分配，单端点异常时自动复检 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
-| `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
-| `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
-| `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
-| `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
-| `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
-| `MAX_DATACENTER_PER_COUNTRY` | `10` | 每个国家/地区写入 nodes.txt 的机房节点上限 |
-| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义优选域名池，逗号分隔，可带端口，如 `a.com:443,b.com:8443` |
-| `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
+| `CHECK_CONCURRENCY` | `24` | 并发检测数，建议 16–24；Cloudflare 免费套餐并发太高反而更容易超时 |
+| `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒） |
+| `CHECK_DEADLINE` | `1500` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
+| `MAX_CANDIDATES` | `400` | 单轮最多检测多少条候选（候选池可能有上千条，没必要全测） |
+| `MAX_CHECK_NODES` | `0` | 精确限制本轮数量；`0` 表示使用 `MAX_CANDIDATES` |
+| `MIN_SUCCESS_RATIO` | `0.1` | 官方 API 节点成功率低于该比例时拒绝发布（0–1），`0` 关闭。只统计官方候选，避免社区候选把比例拉低 |
+| `MIN_SUCCESS_COUNT` | `5` | 可用节点少于该数量时拒绝发布 |
+
+### 候选池与社区源
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `COMMUNITY_SOURCES` | 6 个内置 fork | 社区节点池地址（`data.json` 或 `nodes.txt`），逗号分隔；设为空字符串 `""` 关闭 |
+| `COMMUNITY_MAX_AGE_HOURS` | `72` | 社区节点超过该时长未检测则忽略 |
+| `HISTORY_TTL_HOURS` | `48` | 上一轮检测成功且在该时长内的节点，本轮优先复测 |
+| `POOL_URL` | 自动推导 | 上一轮候选池地址，默认 `<pages>/pool.json`；设为 `none` 关闭 |
+| `PREFER_IP` | `1` | 优先用 CSV 里的 IP 直连，失败再回退域名（绕过 opengw.net 动态域名污染） |
+| `SSTP_TRY_443` | `0` | IP 直连失败时再试 443 端口（SSTP 是否也在 443 监听仍未验证，默认关闭） |
+
+### 分类与入口
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `ENABLE_IP_INTEL` | `1` | 用 ip-api 批量补全 ASN / hosting 信号，作为分类第二票 |
+| `MAX_RESIDENTIAL_PER_COUNTRY` | `30` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限 |
+| `MAX_DATACENTER_PER_COUNTRY` | `15` | 每个国家/地区写入 `nodes.txt` 的机房节点上限 |
+| `MAX_UNKNOWN_PER_COUNTRY` | `5` | 每个国家/地区写入 `nodes.txt` 的未知节点上限 |
+| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义入口池，逗号分隔，可带端口，如 `a.com:443,b.com:8443`；非 Cloudflare 网段的会被剔除 |
+| `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；每行一个 `IP:端口` 或 IPv6，逗号分隔多个 |
+| `EDGE_VERIFY` | `1` | 对入口做一次 TCP 连通性抽查，剔除连不上的 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_MIRROR` | 官方 API / 内置镜像 | 数据源，一般不用改 |
-| `NODES_URL` | 自动推导 | 仅用于日志展示；默认按 `GITHUB_REPOSITORY` 推导 |
+| `NODES_URL` | 自动推导 | 仅用于日志与派生地址；默认按 `GITHUB_REPOSITORY` 推导 |
 
 ## 产物说明
 
@@ -91,25 +119,37 @@ on:
 ```
 
 - 备注中的 `#`、`$` 会被剔除，避免破坏行格式
-- 每个国家/地区有数量上限（见上表），避免订阅过大
+- 住宅在前、机房次之、未知最后；每个国家/地区有数量上限（见上表）
 - 同一链接不会重复出现
 
-### `data.json`（schema_version = 1）
+另外三份按层次拆开的文件，适合只想用某一类节点的场景：
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `nodes.all.txt` | 全部可用节点，不受每国上限限制 |
+| `nodes.residential.txt` | 只含住宅节点 |
+| `nodes.datacenter.txt` | 只含机房节点 |
+
+### `data.json`（schema_version = 2）
+
+保留 v1 的所有字段，dashboard 无需改动；新增 `signals` / `confidence` / 候选池统计。
 
 下面只截取 1 个国家/1 个节点做示例，真实文件包含全部检测结果。
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "generated_at": "2026-01-01 00:00:00 UTC",
   "source": "vpngate.net/api/iphone",
   "worker_host": "abc.workers.dev",
   "duration_s": 68.2,
   "stats": {
-    "raw_nodes": 95, "sstp_nodes": 87, "checked": 87,
-    "success": 31, "failed": 56, "worker_errors": 0,
+    "raw_nodes": 95, "sstp_nodes": 87, "checked": 400,
+    "success": 31, "failed": 369, "worker_errors": 0,
     "timed_out": 0, "countries": 12,
-    "residential_est": 18, "datacenter_est": 13, "unknown_est": 0
+    "residential_est": 18, "datacenter_est": 13, "unknown_est": 0,
+    "candidates": 400, "pool_size": 1180, "community_seen": 640, "history_used": 260,
+    "sources": {"api": 87, "community": 640, "history": 260}
   },
   "countries": {
     "JP": {
@@ -119,19 +159,25 @@ on:
         {
           "host": "public-vpn-153.opengw.net", "port": 443,
           "ip": "219.100.37.153", "country": "Japan", "country_code": "JP",
-          "ping": 45, "score": 123456,
-          "protocol": "sstp", "link": "sstp://vpn:vpn@public-vpn-153.opengw.net:443",
+          "ping": 45, "score": 123456, "source": "api",
+          "protocol": "sstp", "link": "sstp://vpn:vpn@219.100.37.153:443",
           "status": "success", "success": true,
           "latency_ms": 120, "colo": "NRT",
-          "residential": "residential",
+          "residential": "residential", "confidence": 0.75,
+          "signals": {"worker_is_hosting": false, "ipapi_hosting": false,
+                      "asn": 4713, "votes": {"datacenter": 0, "residential": 2}},
           "exit": {"ip": "198.51.100.7", "country": "Japan", "country_code": "JP",
-                   "city": "Tokyo", "asn": 1234, "org": "NTT EAST", "is_datacenter": false}
+                   "city": "Tokyo", "asn": 4713, "org": "NTT EAST", "is_datacenter": false}
         }
       ]
     }
   }
 }
 ```
+
+### `pool.json`
+
+上一轮 / 历史候选的持久化记录（`host`、`port`、`ip`、最近成功时间、连续失败次数等）。下一轮从 Pages 读回，用来把「今天没在官方 API 里、但上周可用」的节点重新测一遍。`POOL_URL=none` 可关闭。
 
 ## 本地运行
 
@@ -149,7 +195,7 @@ CHECK_WORKER="https://abc.workers.dev/check?sstp=vpn:vpn@" MAX_CHECK_NODES=5 pyt
 
 ```bash
 pip install -r requirements-dev.txt
-pytest        # 含离线端到端测试：本地假数据源 + 假 Worker
+pytest        # 含离线端到端测试：本地假数据源 + 假 Worker + 假社区池
 ruff check .
 ```
 
@@ -166,20 +212,27 @@ A：先确认 Worker 地址能手动访问：浏览器打开
 `https://<DOMAIN>/check?sstp=vpn:vpn@www.iplocate.io:443`
 能返回 JSON 才说明 Worker 正常。若返回错误，检查 Worker 是否部署、路由是否过期。
 
+**Q：Worker 返回 `TCP Loop detected`，结果全是 0**
+A：这是 Worker 所在 Cloudflare colo 的出站被拒（连 `8.8.8.8:443` 也一样），跟节点无关。工作流会先做一次健康检查并给出警告；换一个 Worker、或等下一次调度换到别的 colo 即可。
+
 **Q：Worker 全部请求异常 / 节点全红**
 A：流水线会**拒绝发布**并保留上一次结果，这是预期行为，避免你的订阅被清空。
 
 **Q：成功数很少**
-A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU 配额可能不足以完成 SSTP 握手。可先用 `MAX_CHECK_NODES=10` 抽样确认，再考虑换自建检测机。
+A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU 配额可能不足以完成 SSTP 握手。可先用 `MAX_CHECK_NODES=10` 抽样确认，再考虑换自建检测机或增加 `CHECK_WORKERS`。
 
 **Q：`data.json` 里的住宅/机房准不准**
-A：主要依据 Worker 返回的出口 ASN 与 `is_datacenter` 标记（来自第三方 IP 库），仅供参考；标记为「未识别」的节点两者都不满足。
+A：多信号投票结果，不是权威判定。`confidence` 越低越不可靠；`unknown` 表示既没有机房信号也没有住宅信号。
+
+**Q：为什么订阅里有节点连不上**
+A：`nodes.txt` 里的「入口」是 Cloudflare 边缘地址，只影响连 Worker 的那一跳；真正的 SSTP 上游是每行末尾的 `$sstp://` 部分。入口已按 Cloudflare 网段过滤，但节点本身随时会下线，所以订阅需要定时更新。
 
 ## 已知限制
 
-- VPN Gate 官方 API 只提供约 100 个节点，TCP(SSTP) 约 80–90 个，覆盖量受源站限制。
+- VPN Gate 官方 API 单轮只给约 95–96 个节点，TCP(SSTP) 约 80–90 个，且没有分页；要扩大覆盖只能靠历史候选池和社区 fork 的节点池（它们同样是这些节点的历史快照）。
 - VPN Gate 没有 HTTPS 接口，只能走 `http://`，部分网络环境可能访问不了。
 - 「`proto tcp` 即 SSTP」是基于 VPN Gate 行为推断的近似：官方 API 没有 SSTP 字段，TCP 端口即 SSTP 监听端口。
+- 社区节点池只用于「发现候选」，全部会用你自己的 Worker 重新检测，不会直接采信别人的成功标记。
 - 检测依赖第三方 Worker 与 IP 库，结果不代表节点长期稳定。
 
 ## 免责声明

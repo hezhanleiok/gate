@@ -28,6 +28,10 @@ on:
         description: '额外的检测 Worker（可选，逗号分隔的 host 或完整地址）'
         required: false
         default: ''
+      edge_hosts:
+        description: '这次用的 Cloudflare 入口（逗号或换行分隔，格式 IP 或 IP:443；留空 = 用仓库里的 edge_hosts.txt）'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -49,6 +53,9 @@ env:
   MIN_SUCCESS_COUNT: '5'
   COMMUNITY_MAX_AGE_HOURS: '72'
   HISTORY_TTL_HOURS: '48'
+  # 手动 Run workflow 时可以直接粘贴本机优选出来的入口（不用改仓库文件）；
+  # 留空就用仓库里的 edge_hosts.txt，Schedule 触发时也是这个行为。
+  EDGE_HOSTS: ${{ inputs.edge_hosts }}
 
 jobs:
   check:

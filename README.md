@@ -130,18 +130,42 @@ on:
 但 GitHub 的 runner 在弗吉尼亚，它测出来正好相反：会保留 LAX/SJC、剔掉 HKG。
 所以 `EDGE_PROBE` 默认关闭，别在 Actions 里开。
 
-正确做法是**测一次、固定在 `edge_hosts.txt`**：
+## 换优选 IP：三个入口，挑顺手的用
+
+节点质量不稳定，一般隔一段时间就要换一批。`edge_hosts.txt` 就是那个「填写的地方」：
+每行一个 `IP:443`，`#` 开头是注释，写完提交即可，流水线会**只**用这份清单。
+
+### 1. 直接在 Actions 里粘贴（最快，不用改文件）
+
+`Actions` → `VPN Gate Node Check` → **Run workflow** → `edge_hosts` 一栏粘贴这批 IP
+（逗号或换行都行，`IP` 不写端口默认 443）→ 运行。留空则用仓库里的 `edge_hosts.txt`。
+
+适合「临时想试一批」：不会改订阅文件里的固定清单，下次定时任务又回到 `edge_hosts.txt`。
+
+### 2. 本机复制 → 一条命令写文件（推荐日常）
+
+本机优选工具（CloudflareSpeedTest 之类）测完，复制结果，然后：
 
 ```bash
-# 1) 本机测一轮，自动挑出落点最好、RTT 最低的入口并写文件
-CHECK_WORKER=abc.workers.dev python tools/probe_edges_local.py --write
-
-# 2) 提交后流水线直接用它（文件里的入口不会再混入优选 API 的 IP）
-git add edge_hosts.txt && git commit -m "chore: 固定本机实测入口" && git push
+python tools/probe_edges_local.py --clipboard --no-probe --write
+git add edge_hosts.txt && git commit -m "chore: 换一批优选入口" && git push
 ```
 
-换网络环境（换宽带、换城市、换运营商）后重跑一遍即可。不写 `--write` 时只打印排名和一行
-`EDGE_HOSTS=...`，可以直接贴进仓库变量。
+`--no-probe` 表示「我已经选好了，只做格式校验 + Cloudflare 网段过滤」，不会再去测一遍。
+读不了剪贴板时，也可以用 `--entries "IP1:443,IP2:443"` 直接给。
+
+### 3. 让我帮你按实测挑（会慢一点，但能剔除走远机房的）
+
+```bash
+python tools/probe_edges_local.py --clipboard --write --keep 4
+```
+
+它会逐个入口实测落点和 RTT，先按机房分组，再在最好的机房里按 RTT 选，写到 `edge_hosts.txt`。
+`--keep` 控制保留几个。注意握手耗时受上游节点负载影响，同一次测量里也可能差 1 秒，
+所以是否「顺着」还是看机房分布那一行。
+
+换网络环境（换宽带、换城市、换运营商）后重跑一遍即可。不加 `--write` 时只打印排名和一行
+`EDGE_HOSTS=...`，可以直接贴进 Actions 的 `edge_hosts` 输入框。
 
 ## 产物说明
 
@@ -263,7 +287,7 @@ A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU �
 A：多信号投票结果，不是权威判定。`confidence` 越低越不可靠；`unknown` 表示既没有机房信号也没有住宅信号。
 
 **Q：为什么订阅里的入口 IP 都差不多，换了 IP 会不会更快**
-A：入口决定你连到哪个 Cloudflare 机房（香港 / 洛杉矶 / 圣何塞），握手能差 1 秒以上，但**落到哪个机房只取决于你自己的宽带出口**，GitHub 机房测不出来。用 `python tools/probe_edges_local.py --write` 在本机测一次，结果写进 `edge_hosts.txt` 后就固定下来，流水线不会再混入优选 API 的 IP。
+A：入口决定你连到哪个 Cloudflare 机房（香港 / 洛杉矶 / 圣何塞），握手能差 1 秒以上，但**落到哪个机房只取决于你自己的宽带出口**，GitHub 机房测不出来。换一批见上面的「换优选 IP」：Actions 里粘贴，或本机 `python tools/probe_edges_local.py --clipboard --no-probe --write` 写进 `edge_hosts.txt`，流水线就只用手填的入口，不会再混入优选 API 的 IP。
 
 **Q：为什么订阅里有节点连不上**
 A：`nodes.txt` 里的「入口」是 Cloudflare 边缘地址，只影响连 Worker 的那一跳；真正的 SSTP 上游是每行末尾的 `$sstp://` 部分。入口已按 Cloudflare 网段过滤，但节点本身随时会下线，所以订阅需要定时更新。

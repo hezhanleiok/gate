@@ -7,11 +7,18 @@
 
 用法::
 
-    python tools/probe_edges_local.py                  # 只测，打印排名
-    python tools/probe_edges_local.py --write          # 同时写入 edge_hosts.txt
-    python tools/probe_edges_local.py --keep 6         # 固定几个入口（默认 6）
-    python tools/probe_edges_local.py --target vpn1.opengw.net:1411
-    python tools/probe_edges_local.py --entries 104.18.31.44:443,104.20.29.222:443
+    # 换一批：本机优选工具里复制结果，一条命令贴进去（推荐日常用）
+    python tools/probe_edges_local.py --clipboard --no-probe --write
+
+    # 或者直接给一串
+    python tools/probe_edges_local.py --entries 104.18.31.44:443,104.20.29.222:443 --no-probe --write
+
+    # 让我帮你测：按实测落点 + RTT 自动挑最合适的几个
+    python tools/probe_edges_local.py --write
+    python tools/probe_edges_local.py --clipboard --write --keep 4
+
+    # 只测不改文件，打印排名和一行 EDGE_HOSTS=...
+    python tools/probe_edges_local.py
 
 环境变量：``CHECK_WORKER``（完整地址）或 ``DOMAIN``（只填 host）指定你的 Worker。
 """
@@ -50,6 +57,32 @@ FALLBACK_ENTRIES = [
 EDGE_HOSTS_FILE = "edge_hosts.txt"
 NODE_LINE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[0-9.]+):(\d{1,5})#([^#$]*)\$sstp://vpn:vpn@(.+):(\d{1,5})$")
 
+# 和 vpngate.py 里的 CLOUDFLARE_CIDRS 保持一致；只用来过滤明显不是 Cloudflare 的 IP。
+CLOUDFLARE_CIDRS = (
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+)
+
 
 def out(text: str = "") -> None:
     try:
@@ -72,6 +105,8 @@ def normalize_endpoint(raw: str) -> str | None:
         port = rest[1:] if rest.startswith(":") else "443"
         return f"[{host}]:{port}"
     if ":" in item:
+        if item.count(":") >= 2:  # 裸 IPv6，没有端口
+            return f"[{item}]:443"
         host, port = item.rsplit(":", 1)
         return f"{host}:{port}" if host and port.isdigit() else None
     return f"{item}:443"
@@ -236,6 +271,61 @@ def score(row: dict) -> float:
     return tcp + handshake
 
 
+def split_clipboard_text(text: str) -> list[str]:
+    """把粘贴进来的一坨文本拆成入口：支持逗号、空格、换行、制表符分隔。"""
+    return [item for item in re.split(r"[\s,;]+", text or "") if item]
+
+
+def read_clipboard() -> str:
+    """读系统剪贴板，省得把一长串 IP 再粘到命令行里。"""
+    commands = (
+        ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        ["pbpaste"],
+        ["xclip", "-selection", "clipboard", "-o"],
+    )
+    import subprocess
+
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout
+    return ""
+
+
+def filter_cloudflare(endpoints: list[str]) -> tuple[list[str], list[str]]:
+    """剔除不在 Cloudflare 网段里的入口（域名、内网 IP、写错的端口都会被挡掉）。"""
+    import ipaddress
+
+    networks = [ipaddress.ip_network(cidr) for cidr in CLOUDFLARE_CIDRS]
+    kept: list[str] = []
+    dropped: list[str] = []
+    seen: set[str] = set()
+    for endpoint in endpoints:
+        if endpoint.startswith("["):
+            end = endpoint.find("]")
+            host = endpoint[1:end] if end != -1 else endpoint
+        elif ":" in endpoint:
+            host = endpoint.rsplit(":", 1)[0]
+        else:
+            host = endpoint
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            dropped.append(endpoint)
+            continue
+        if not any(address.version == network.version and address in network for network in networks):
+            dropped.append(endpoint)
+            continue
+        if endpoint in seen:
+            continue
+        seen.add(endpoint)
+        kept.append(endpoint)
+    return kept, dropped
+
+
 def normalize_worker_base(raw: str) -> str:
     """把 `host` / `https://host/check` / 完整地址统一成 `...?sstp=vpn:vpn@` 前缀。"""
     value = (raw or "").strip()
@@ -253,9 +343,23 @@ def normalize_worker_base(raw: str) -> str:
     return f"{parts.scheme}://{parts.netloc}{path}?{query}"
 
 
+def write_edge_hosts(endpoints: list[str], note: str) -> None:
+    header = (
+        "# 我自己优选的 Cloudflare 入口，tools/probe_edges_local.py 生成；每行一个，改完直接提交。\n"
+        f"# {note}\n"
+        "# 重新测：python tools/probe_edges_local.py --write\n"
+        "# 只想换一批（比如本机优选工具刚测出来的）：python tools/probe_edges_local.py --clipboard --no-probe --write\n"
+    )
+    with open(EDGE_HOSTS_FILE, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(header + "\n".join(endpoints) + "\n")
+    out(f"已写入 {EDGE_HOSTS_FILE}（{len(endpoints)} 个入口），提交后流水线会直接用它。")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="在本机实测 Cloudflare 入口，生成 edge_hosts.txt")
-    parser.add_argument("--entries", default="", help="候选入口，逗号分隔；默认读 edge_hosts.txt 或内置表")
+    parser = argparse.ArgumentParser(description="在本机优选 Cloudflare 入口，生成 edge_hosts.txt")
+    parser.add_argument("--entries", default="", help="候选入口，逗号/换行分隔；默认读 edge_hosts.txt 或内置表")
+    parser.add_argument("--clipboard", action="store_true", help="从系统剪贴板读取候选入口（适合直接粘贴优选结果）")
+    parser.add_argument("--no-probe", action="store_true", help="只做格式校验和 CF 网段过滤，不实测落点")
     parser.add_argument("--target", default="", help="探针节点 host:port；默认取 nodes.txt 的第一行")
     parser.add_argument("--worker", default="", help="Worker 地址；默认读 CHECK_WORKER / DOMAIN")
     parser.add_argument("--keep", type=int, default=6, help="固定几个入口（默认 6）")
@@ -264,6 +368,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--samples", type=int, default=3, help="每个入口 TCP 采样次数")
     parser.add_argument("--write", action="store_true", help="把结果写入 edge_hosts.txt")
     args = parser.parse_args(argv)
+
+    if args.entries:
+        raw_entries = args.entries
+        source = "命令行 --entries"
+    elif args.clipboard:
+        raw_entries = read_clipboard()
+        source = "剪贴板"
+        if not raw_entries.strip():
+            out("剪贴板是空的：先在本机优选工具里复制结果，再运行这条命令。")
+            return 2
+    else:
+        raw_entries = "\n".join(read_entries_file(EDGE_HOSTS_FILE))
+        source = EDGE_HOSTS_FILE
+        if not raw_entries.strip():
+            raw_entries = "\n".join(default_entries())
+            source = "内置入口表"
+
+    candidates = [item for item in (normalize_endpoint(x) for x in split_clipboard_text(raw_entries)) if item]
+    candidates, dropped = filter_cloudflare(candidates)
+    out(f"候选来源 : {source}，过滤后 {len(candidates)} 个入口")
+    if dropped:
+        out(f"已剔除   : {len(dropped)} 个不是 Cloudflare 网段的（{', '.join(dropped[:5])}{' ...' if len(dropped) > 5 else ''}）")
+    if not candidates:
+        out("没有可用的 Cloudflare 入口：检查粘贴内容，格式应为 `IP:443` 或 `IP`（默认 443）。")
+        return 2
+
+    if args.no_probe:
+        out("")
+        for endpoint in candidates:
+            out(f"  {endpoint}")
+        out("")
+        out("EDGE_HOSTS=" + ",".join(candidates))
+        if args.write:
+            write_edge_hosts(candidates, f"{time.strftime('%Y-%m-%d %H:%M:%S')} 从{source}导入，未实测落点。")
+        else:
+            out("加上 --write 就会写入 edge_hosts.txt。")
+        return 0
 
     worker_base = normalize_worker_base(args.worker or resolve_worker())
     if not worker_base:
@@ -275,16 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         out("找不到探针节点：请用 --target 指定一个可用的 SSTP 节点（host:port）。")
         return 2
 
-    if args.entries:
-        candidates = [item for item in (normalize_endpoint(x) for x in args.entries.split(",")) if item]
-    else:
-        candidates = [item for item in (normalize_endpoint(x) for x in read_entries_file(EDGE_HOSTS_FILE)) if item]
-        if not candidates:
-            candidates = [item for item in (normalize_endpoint(x) for x in default_entries()) if item]
-
     out(f"Worker   : {worker_base}")
     out(f"探针节点 : {target}")
-    out(f"候选入口 : {len(candidates)} 个，每个 {args.samples} 次 TCP 采样")
+    out(f"开始实测 : {len(candidates)} 个入口，每个 {args.samples} 次 TCP 采样")
     out("")
 
     with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as executor:
@@ -316,7 +450,6 @@ def main(argv: list[str] | None = None) -> int:
     fastest_tcp = same_colo[0]["tcp_ms"]
     picked = [row for row in same_colo if row["tcp_ms"] <= fastest_tcp + args.margin][: max(1, args.keep)]
     endpoints = [row["endpoint"] for row in picked]
-    best = same_colo[0]
 
     out("")
     out("机房分布: " + ", ".join(f"{colo}×{len(group)}" for colo, group in by_colo.items()))
@@ -327,14 +460,10 @@ def main(argv: list[str] | None = None) -> int:
     out("EDGE_HOSTS=" + ",".join(endpoints))
 
     if args.write:
-        header = (
-            "# 本机实测挑出来的 Cloudflare 入口，tools/probe_edges_local.py 生成。\n"
-            f"# 生成时间 {time.strftime('%Y-%m-%d %H:%M:%S')}，探针 {target}，最优落点 {best['colo']}。\n"
-            "# 想重新测：python tools/probe_edges_local.py --write\n"
+        write_edge_hosts(
+            endpoints,
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} 实测生成，探针 {target}，选中机房 {best_colo}。",
         )
-        with open(EDGE_HOSTS_FILE, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(header + "\n".join(endpoints) + "\n")
-        out(f"已写入 {EDGE_HOSTS_FILE}（{len(endpoints)} 个入口），提交后流水线会直接用它。")
     return 0
 
 

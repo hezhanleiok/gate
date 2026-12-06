@@ -33,6 +33,9 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  # 重跑时需要用 gh api 删掉上一轮遗留的 github-pages 产物，否则同名产物会变成 2 个，
+  # deploy-pages 会报 "Multiple artifacts named github-pages were unexpectedly found"
+  actions: write
 
 concurrency:
   group: gate-check
@@ -178,6 +181,23 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      - name: Clean stale pages artifacts
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name == "github-pages") | .id')
+          if [ -z "$ids" ]; then
+            echo "没有遗留的 github-pages 产物"
+            exit 0
+          fi
+          for id in $ids; do
+            echo "删除遗留产物 $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -185,7 +205,25 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+
+      # Pages 偶尔会返回 "Deployment failed, try again later"（GitHub 侧临时故障），
+      # 自动退避重试一次，避免整轮检测白跑。
+      - name: Wait before deploy retry
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
+      - name: Fail if deploy still failed
+        if: steps.deployment.outcome == 'failure' && steps.deployment_retry.outcome == 'failure'
+        run: |
+          echo "两次部署都失败，请到 Actions 页面新开一轮 Run workflow。" >&2
+          exit 1
 
       - name: Show site URL
         run: |

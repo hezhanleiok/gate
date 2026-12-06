@@ -148,6 +148,18 @@ on:
 CHECK_VIA=172.67.74.102,104.26.14.148 python vpngate.py
 ```
 
+国内直连 `vpngate.net` 通常会超时，这时流水线会自动降级用仓库里已发布的 `pool.json` 当候选池，
+照样能跑完；建议带上仓库信息，否则拿不到 `nodes.txt` 地址：
+
+```bash
+GITHUB_REPOSITORY=owner/repo \
+CHECK_WORKER=abc.workers.dev \
+CHECK_VIA=172.67.74.102,104.26.14.148,104.18.31.44 \
+python vpngate.py
+```
+
+跑完 `public/nodes.txt` 就是按香港机位排好序的结果，提交后订阅立刻用上。
+
 **注意**：机位取决于**调用者离哪个机房近**，不是入口 IP 自带的属性。所以这条只在本机跑有效；
 GitHub Actions 在弗吉尼亚，钉了入口也还是弗吉尼亚执行，排序依旧不代表你的体验。
 

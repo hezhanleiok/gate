@@ -12,7 +12,7 @@
 - 只用 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测，支持多个检测 Worker 轮换
 - Cloudflare Worker 返回真实出口 IP、ASN、机房/住宅属性、延迟
 - 住宅/机房判定用**多信号投票**（Worker 标记 + ip-api 的 hosting/proxy + 机房 ASN 表 + 运营商关键字），并给出置信度
-- 入口池只保留 Cloudflare 网段，避免把订阅指向已经不可用的主机
+- 入口池只保留 Cloudflare 网段，再逐个实测落点与握手，剔除会把你送到远机房的入口
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、候选池（`pool.json`）和 4 份订阅文件
 - 源站失败自动回退镜像；检测整体失败或成功率异常时**拒绝发布**，不会用空结果覆盖上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
@@ -31,6 +31,7 @@ GitHub Actions (手动或 cron)
         │     主机名优先，失败再换 IP 重试一次
         ├─ 多信号判定住宅 / 机房 / 未知，按稳定性与延迟排序
         ├─ 过滤 Cloudflare 入口池（静态池 + 优选 API）
+        ├─ 用本轮活节点逐个探测入口，只留落点/握手最优的
         └─ 生成 public/{data.json,pool.json,index.html,nodes*.txt}
                     │
                     └─ GitHub Pages → nodes.txt 作为 edgetunnel 的「自定义优选 IP」
@@ -106,6 +107,9 @@ on:
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义入口池，逗号分隔，可带端口，如 `a.com:443,b.com:8443`；非 Cloudflare 网段的会被剔除 |
 | `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；每行一个 `IP:端口` 或 IPv6，逗号分隔多个 |
 | `EDGE_VERIFY` | `1` | 对入口做一次 TCP 连通性抽查，剔除连不上的 |
+| `EDGE_PROBE` | `1` | 用本轮刚测活的节点当探针，逐个入口实测落点与握手耗时，只保留接近最优的入口 |
+| `EDGE_PROBE_MARGIN_MS` | `700` | 实测握手比最优入口慢超过该值就剔除（默认能滤掉 LAX/SJC 这类远机房） |
+| `EDGE_PROBE_MIN_HOLD` | `3` | 至少保留多少个入口，避免全部被剔光 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_MIRROR` | 官方 API / 内置镜像 | 数据源，一般不用改 |
 | `NODES_URL` | 自动推导 | 仅用于日志与派生地址；默认按 `GITHUB_REPOSITORY` 推导 |
@@ -228,6 +232,9 @@ A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU �
 
 **Q：`data.json` 里的住宅/机房准不准**
 A：多信号投票结果，不是权威判定。`confidence` 越低越不可靠；`unknown` 表示既没有机房信号也没有住宅信号。
+
+**Q：为什么每次订阅里的入口 IP 不一样**
+A：入口会按本轮实测结果排序后轮流分配。同一条线路访问不同 Cloudflare IP 可能落到不同机房（比如香港 vs 洛杉矶），握手时间能差一倍；`EDGE_PROBE=0` 可以关掉筛选，`EDGE_HOSTS` 可以固定成你自己测好的入口。
 
 **Q：为什么订阅里有节点连不上**
 A：`nodes.txt` 里的「入口」是 Cloudflare 边缘地址，只影响连 Worker 的那一跳；真正的 SSTP 上游是每行末尾的 `$sstp://` 部分。入口已按 Cloudflare 网段过滤，但节点本身随时会下线，所以订阅需要定时更新。

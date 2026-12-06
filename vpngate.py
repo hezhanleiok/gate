@@ -29,6 +29,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -473,6 +474,9 @@ class Config:
     enable_intel: bool
     edge_verify: bool
     pool_url: str
+    edge_probe: bool = True
+    edge_probe_margin_ms: int = 700
+    edge_probe_min_hold: int = 3
 
     @property
     def worker_base(self) -> str:
@@ -546,6 +550,9 @@ class Config:
             enable_intel=_env_bool("ENABLE_IP_INTEL", True),
             edge_verify=_env_bool("EDGE_VERIFY", True),
             pool_url=pool_url,
+            edge_probe=_env_bool("EDGE_PROBE", True),
+            edge_probe_margin_ms=_env_int("EDGE_PROBE_MARGIN_MS", 700),
+            edge_probe_min_hold=_env_int("EDGE_PROBE_MIN_HOLD", 3, minimum=1),
         )
 
 
@@ -1538,7 +1545,137 @@ def filter_edge_hosts(endpoints: Iterable[str], verify: bool = False) -> tuple[l
     return kept, dropped
 
 
-def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]:
+def _dechunk(data: bytes) -> bytes:
+    """解 HTTP chunked 编码；解析失败就原样返回。"""
+    out = bytearray()
+    while data:
+        line, separator, rest = data.partition(b"\r\n")
+        if not separator:
+            break
+        try:
+            size = int(line.split(b";")[0], 16)
+        except ValueError:
+            break
+        if size <= 0:
+            break
+        out += rest[:size]
+        data = rest[size + 2:]
+    return bytes(out)
+
+
+def _http_get_via_edge(edge: str, worker_base: str, target: str, timeout: float) -> dict[str, Any] | None:
+    """固定连接到一个入口 IP，但 SNI/Host 仍用 Worker 域名。
+
+    这样才能测量「这个入口会把你送到哪个 Cloudflare 机房」，普通 requests 做不到
+    （它只按 URL 里的主机名连接）。
+    """
+    host, port = split_endpoint(edge)
+    parts = urlsplit(worker_base)
+    sni = parts.hostname or ""
+    if not sni:
+        return None
+    request_path = f"{parts.path or '/check'}?{parts.query}{quote(target, safe='')}"
+
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=sni) as tls:
+                request = (
+                    f"GET {request_path} HTTP/1.1\r\n"
+                    f"Host: {sni}\r\n"
+                    "User-Agent: gate-edge-probe/1.0\r\n"
+                    "Accept: application/json\r\n"
+                    "Accept-Encoding: identity\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                tls.sendall(request.encode("ascii"))
+                chunks: list[bytes] = []
+                total = 0
+                while total < 65536:
+                    data = tls.recv(8192)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    total += len(data)
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+
+    raw_bytes = b"".join(chunks)
+    head, _, body = raw_bytes.partition(b"\r\n\r\n")
+    if not body:
+        return None
+    if b"transfer-encoding: chunked" in head.lower():
+        body = _dechunk(body)
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def probe_edges(
+    endpoints: list[str],
+    worker_base: str,
+    target: str,
+    timeout: float,
+    concurrency: int = 8,
+) -> list[tuple[str, int | None, str | None]]:
+    """逐个入口实测一次，返回 (入口, 握手耗时, 落点 colo)。"""
+
+    def probe(endpoint: str) -> tuple[str, int | None, str | None]:
+        payload = _http_get_via_edge(endpoint, worker_base, target, timeout)
+        if not payload:
+            return endpoint, None, None
+        response_ms = payload.get("responseTime")
+        if not isinstance(response_ms, int):
+            response_ms = None
+        return endpoint, response_ms, payload.get("colo")
+
+    if not endpoints:
+        return []
+    with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(endpoints)))) as executor:
+        return list(executor.map(probe, endpoints))
+
+
+def select_fast_edges(
+    probes: list[tuple[str, int | None, str | None]],
+    margin_ms: int = 700,
+    min_hold: int = 3,
+) -> tuple[list[str], list[str]]:
+    """保留握手指令接近最优的入口；探测失败的、明显更慢的剔除。"""
+    alive = sorted(
+        ((endpoint, ms, colo) for endpoint, ms, colo in probes if ms is not None),
+        key=lambda item: item[1],
+    )
+    dropped = [endpoint for endpoint, ms, _ in probes if ms is None]
+    if not alive:
+        return [], dropped
+
+    best = alive[0][1]
+    kept = [endpoint for endpoint, ms, _ in alive if ms <= best + margin_ms]
+    if len(kept) < min_hold:
+        kept = [endpoint for endpoint, _, _ in alive[:max(min_hold, len(kept))]]
+    kept_set = set(kept)
+    dropped.extend(endpoint for endpoint, _, _ in alive if endpoint not in kept_set)
+    return kept, dropped
+
+
+def _pick_probe_target(results: list[dict[str, Any]]) -> str | None:
+    """挑一个本轮刚测活的节点当入口探针，保证探测能真正跑完握手。"""
+    for node in sorted((r for r in results if r.get("success")), key=_rank_key):
+        endpoint = node.get("endpoint")
+        if endpoint:
+            return str(endpoint)
+    return None
+
+
+def get_combined_edge_hosts(
+    cfg: Config,
+    session: requests.Session,
+    probe_target: str | None = None,
+) -> list[str]:
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined, dropped = filter_edge_hosts(
         list(cfg.edge_hosts) + api_endpoints,
@@ -1551,6 +1688,25 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
         combined, _ = filter_edge_hosts([normalize_endpoint(x) or "" for x in DEFAULT_EDGE_HOSTS])
     if not combined:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
+
+    if cfg.edge_probe and probe_target and len(combined) > 1:
+        probes = probe_edges(
+            combined,
+            cfg.worker_base,
+            probe_target,
+            timeout=min(cfg.check_timeout, 20),
+        )
+        ordered = sorted(probes, key=lambda item: (item[1] is None, item[1] or 0))
+        log(
+            "EDGE POOL",
+            "入口实测(" + probe_target + "): "
+            + ", ".join(f"{endpoint}={ms}ms/{colo}" for endpoint, ms, colo in ordered),
+        )
+        kept, gone = select_fast_edges(probes, cfg.edge_probe_margin_ms, cfg.edge_probe_min_hold)
+        if kept:
+            combined = kept
+            log("EDGE POOL", f"按实测延迟保留 {len(kept)} 个入口，剔除 {len(gone)} 个")
+
     log(
         "EDGE POOL",
         f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API {len(api_endpoints)} 个, 可用 {len(combined)} 个",
@@ -1925,7 +2081,7 @@ def main() -> None:
         },
     )
 
-    edge_hosts = get_combined_edge_hosts(cfg, session)
+    edge_hosts = get_combined_edge_hosts(cfg, session, probe_target=_pick_probe_target(results))
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, pool)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log(

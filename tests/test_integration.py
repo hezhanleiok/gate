@@ -117,6 +117,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("OPTIMAL_API", "")
     monkeypatch.setenv("EDGE_HOSTS", "104.18.17.82:443")
     monkeypatch.setenv("EDGE_VERIFY", "0")
+    monkeypatch.setenv("EDGE_PROBE", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")
     monkeypatch.setenv("CHECK_DEADLINE", "60")

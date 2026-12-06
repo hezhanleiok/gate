@@ -157,6 +157,58 @@ def test_filter_edge_hosts_drops_non_cloudflare():
 
 
 # ---------------------------------------------------------------------------
+# 入口实测筛选
+# ---------------------------------------------------------------------------
+def test_select_fast_edges_drops_slow_and_failed():
+    probes = [
+        ("104.26.10.39:443", 1254, "HKG"),
+        ("104.18.31.44:443", 1300, "HKG"),
+        ("172.67.74.102:443", 1201, "HKG"),
+        ("172.66.0.172:443", 2179, "LAX"),
+        ("104.17.145.145:443", 2218, "SJC"),
+        ("172.66.1.250:443", None, None),
+    ]
+    kept, dropped = vpngate.select_fast_edges(probes, margin_ms=700, min_hold=3)
+    assert kept == ["172.67.74.102:443", "104.26.10.39:443", "104.18.31.44:443"]
+    assert "172.66.0.172:443" in dropped
+    assert "104.17.145.145:443" in dropped
+    assert "172.66.1.250:443" in dropped
+
+
+def test_select_fast_edges_keeps_minimum_when_all_close():
+    probes = [
+        ("a:443", 1200, "HKG"),
+        ("b:443", 1250, "HKG"),
+        ("c:443", 1300, "HKG"),
+        ("d:443", 1350, "HKG"),
+    ]
+    kept, dropped = vpngate.select_fast_edges(probes, margin_ms=100, min_hold=3)
+    assert len(kept) == 3
+    assert dropped == ["d:443"]
+
+
+def test_select_fast_edges_all_failed_returns_empty():
+    kept, dropped = vpngate.select_fast_edges([("a:443", None, None), ("b:443", None, None)])
+    assert kept == []
+    assert len(dropped) == 2
+
+
+def test_dechunk_decodes_body():
+    raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    assert vpngate._dechunk(raw) == b"hello world"
+
+
+def test_pick_probe_target_prefers_residential_success():
+    results = [
+        {"host": "dc", "port": 443, "success": True, "endpoint": "dc:443", "residential": "datacenter"},
+        {"host": "res", "port": 443, "success": True, "endpoint": "res:443", "residential": "residential"},
+        {"host": "dead", "port": 443, "success": False, "endpoint": None, "residential": "unknown"},
+    ]
+    assert vpngate._pick_probe_target(results) == "res:443"
+    assert vpngate._pick_probe_target([{"success": False}]) is None
+
+
+# ---------------------------------------------------------------------------
 # CSV / 镜像解析
 # ---------------------------------------------------------------------------
 HEADER = (

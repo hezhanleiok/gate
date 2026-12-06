@@ -26,7 +26,9 @@ GitHub Actions (手动或 cron)
         ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
         ├─ 读回上一轮候选池 + 拉取社区 fork 的 data.json（只用于发现候选）
         ├─ 合并进候选池 → 按「近期可用 / 官方新节点 / 从没测过 / 可重试」排序
+        ├─ canary 预检 3 个候选，识别检测端出口被拦（TCP Loop detected）
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port
+        │     主机名优先，失败再换 IP 重试一次
         ├─ 多信号判定住宅 / 机房 / 未知，按稳定性与延迟排序
         ├─ 过滤 Cloudflare 入口池（静态池 + 优选 API）
         └─ 生成 public/{data.json,pool.json,index.html,nodes*.txt}
@@ -90,7 +92,7 @@ on:
 | `COMMUNITY_MAX_AGE_HOURS` | `72` | 社区节点超过该时长未检测则忽略 |
 | `HISTORY_TTL_HOURS` | `48` | 上一轮检测成功且在该时长内的节点，本轮优先复测 |
 | `POOL_URL` | 自动推导 | 上一轮候选池地址，默认 `<pages>/pool.json`；设为 `none` 关闭 |
-| `PREFER_IP` | `1` | 优先用 CSV 里的 IP 直连，失败再回退域名（绕过 opengw.net 动态域名污染） |
+| `PREFER_IP` | `0` | `1` 时优先用 CSV 里的 IP 探测，失败再回退主机名。默认关：Worker 用 IP 做 SSTP 握手会因 SNI 不匹配而失败 |
 | `SSTP_TRY_443` | `0` | IP 直连失败时再试 443 端口（SSTP 是否也在 443 监听仍未验证，默认关闭） |
 
 ### 分类与入口
@@ -213,7 +215,10 @@ A：先确认 Worker 地址能手动访问：浏览器打开
 能返回 JSON 才说明 Worker 正常。若返回错误，检查 Worker 是否部署、路由是否过期。
 
 **Q：Worker 返回 `TCP Loop detected`，结果全是 0**
-A：这是 Worker 所在 Cloudflare colo 的出站被拒（连 `8.8.8.8:443` 也一样），跟节点无关。工作流会先做一次健康检查并给出警告；换一个 Worker、或等下一次调度换到别的 colo 即可。
+A：这是 Worker 所在 Cloudflare colo 的出站被拒（连 `8.8.8.8:443` 也一样），跟节点无关。流水线开跑前会先用 3 个候选做 canary，如果全部命中这个错误会直接中止并打印 `colo=XXX`；换一个 Worker、或等下一次调度换到别的 colo 即可。
+
+**Q：以前能出节点，改版后 0 个成功**
+A：先看 `CLOUDFLARE WORKER` 那两行「失败原因 Top / colo 分布」。如果是 `TCP Loop detected` 属于出口问题；如果是握手超时，确认 `PREFER_IP` 没被设成 `1`——用 IP 探测时 Worker 的 TLS 的 SNI 是 IP，SSTP 服务端会拒绝，表现为每个节点约 2 秒后失败。
 
 **Q：Worker 全部请求异常 / 节点全红**
 A：流水线会**拒绝发布**并保留上一次结果，这是预期行为，避免你的订阅被清空。

@@ -32,6 +32,7 @@ import socket
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -541,7 +542,7 @@ class Config:
             community_max_age_hours=_env_float("COMMUNITY_MAX_AGE_HOURS", 72.0, minimum=1.0),
             history_ttl_hours=_env_float("HISTORY_TTL_HOURS", 48.0, minimum=1.0),
             try_443=_env_bool("SSTP_TRY_443", False),
-            prefer_ip=_env_bool("PREFER_IP", True),
+            prefer_ip=_env_bool("PREFER_IP", False),
             enable_intel=_env_bool("ENABLE_IP_INTEL", True),
             edge_verify=_env_bool("EDGE_VERIFY", True),
             pool_url=pool_url,
@@ -1228,15 +1229,20 @@ def worker_for(host: str, cfg: Config) -> str:
 
 
 def build_attempts(entry: dict[str, Any], cfg: Config) -> list[tuple[str, int]]:
-    """主用 IP（可绕过动态域名污染），失败时回退域名；SSTP_TRY_443 打开后再补 443。"""
+    """返回按优先级排列的探测目标。
+
+    默认先用主机名（v1 验证过的路径），再用 IP 兜底；`PREFER_IP=1` 时顺序反过来。
+    两者只在都有值且不同时才产生第二次尝试。`SSTP_TRY_443` 打开后再补一个 443 端口。
+    """
     port = int(entry["port"])
     host = entry["host"]
     ip = (entry.get("ip") or "").strip()
     primary = ip if (cfg.prefer_ip and ip) else host
+    secondary = host if primary != host else (ip or "")
 
     attempts: list[tuple[str, int]] = [(primary, port)]
-    if primary != host:
-        attempts.append((host, port))
+    if secondary and secondary != primary:
+        attempts.append((secondary, port))
     if cfg.try_443 and port != 443:
         attempts.append((primary, 443))
     return attempts
@@ -1286,10 +1292,13 @@ def check_one(entry: dict[str, Any], cfg: Config) -> dict[str, Any]:
         "confidence": 0.0,
         "signals": {},
         "attempts": 0,
+        "tried": [],
     }
 
-    for host, port in build_attempts(entry, cfg):
+    attempts = build_attempts(entry, cfg)
+    for index, (host, port) in enumerate(attempts):
         result["attempts"] += 1
+        result["tried"].append(f"{host}:{port}")
         payload, error, kind = _request_check(worker_for(host, cfg), host, port, cfg)
         result["error_kind"] = kind
         result["worker_error"] = kind == "worker"
@@ -1308,6 +1317,10 @@ def check_one(entry: dict[str, Any], cfg: Config) -> dict[str, Any]:
         if not success:
             result["error"] = payload.get("error") or payload.get("message") or "check failed"
             result["worker_error"] = False
+            # 换一个目标主机再试（主机名 ↔ IP）；同主机只是换端口就没必要重复
+            next_attempt = attempts[index + 1] if index + 1 < len(attempts) else None
+            if next_attempt and next_attempt[0] != host:
+                continue
             break
 
         result["error"] = None
@@ -1397,6 +1410,56 @@ def check_all(candidates: list[dict[str, Any]], cfg: Config) -> tuple[list[dict[
             timed_out += 1
         pool.shutdown(wait=False, cancel_futures=True)
     return results, timed_out
+
+
+def run_canary(candidates: list[dict[str, Any]], cfg: Config) -> list[dict[str, Any]]:
+    """先用前几个候选探一下检测通道是否可用。
+
+    这里要区分两种失败：
+      - 节点本身挂了（握手超时等）：正常，继续跑
+      - Cloudflare 报 `TCP Loop detected`：检测端出口被拦，所有节点都会同样失败
+    只有全部探针都命中第二种情况才提前终止，避免白跑 400 次并给出明确原因。
+    """
+    probes = candidates[:3]
+    out: list[dict[str, Any]] = []
+    for entry in probes:
+        host, port = build_attempts(entry, cfg)[0]
+        payload, error, kind = _request_check(worker_for(host, cfg), host, port, cfg)
+        info = {
+            "target": f"{host}:{port}",
+            "success": bool(payload.get("success")) if payload else False,
+            "colo": (payload or {}).get("colo"),
+            "error": (payload or {}).get("error") or error or "",
+        }
+        out.append(info)
+        log(
+            "CANARY",
+            f"{info['target']} -> success={info['success']} colo={info['colo']} "
+            f"error={str(info['error'])[:90]}",
+        )
+
+    if out and not any(i["success"] for i in out) and all("loop" in str(i["error"]).lower() for i in out):
+        colos = ", ".join(sorted({str(i["colo"]) for i in out if i["colo"]})) or "unknown"
+        die(
+            "CLOUDFLARE WORKER",
+            f"检测通道被 Cloudflare 出口拦截（colo={colos}，错误：TCP Loop detected）。"
+            "这是检测端所在机房的问题，不是 VPN Gate 节点的问题；"
+            "换一个检测 Worker、或等下一次调度落到别的 colo 再试。本次不发布。",
+        )
+    return out
+
+
+def summarize_failures(results: list[dict[str, Any]]) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
+    """统计失败原因与 colo，用于在日志里直接说明「为什么全红」。"""
+    errors: Counter[str] = Counter()
+    colos: Counter[str] = Counter()
+    for result in results:
+        if result.get("success"):
+            continue
+        message = str(result.get("error") or "unknown").strip().replace("\n", " ")[:90]
+        errors[message] += 1
+        colos[str(result.get("colo") or "-")] += 1
+    return errors.most_common(5), colos.most_common(5)
 
 
 def classify_results(results: list[dict[str, Any]], session: requests.Session, cfg: Config) -> None:
@@ -1777,6 +1840,8 @@ def main() -> None:
         f"本轮检测 {len(candidates)} 条",
     )
 
+    run_canary(candidates, cfg)
+
     check_started = time.time()
     results, timed_out = check_all(candidates, cfg)
     elapsed = time.time() - check_started
@@ -1789,11 +1854,28 @@ def main() -> None:
         "CLOUDFLARE WORKER",
         f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s",
     )
+    if failed:
+        top_errors, top_colos = summarize_failures(results)
+        log("CLOUDFLARE WORKER", "失败原因 Top: " + " | ".join(f"{msg} ×{n}" for msg, n in top_errors))
+        log("CLOUDFLARE WORKER", "失败请求 colo 分布: " + " | ".join(f"{colo} ×{n}" for colo, n in top_colos))
+        for sample in failed[:3]:
+            log(
+                "CLOUDFLARE WORKER",
+                f"样例 {sample.get('host')}:{sample.get('port')} 尝试 {sample.get('tried')} -> "
+                f"{str(sample.get('error'))[:120]}",
+            )
 
     if candidates and not success and len(worker_errors) == len(candidates):
         die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
     if candidates and not success:
-        die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
+        top_errors, top_colos = summarize_failures(results)
+        hint = top_errors[0][0] if top_errors else "unknown"
+        colo = top_colos[0][0] if top_colos else "-"
+        die(
+            "RESULT",
+            f"所有节点检测失败，本次不发布（保留上一次产物）。"
+            f"最常见错误：{hint}（colo={colo}）；若错误含 TCP Loop detected，属于检测端出口问题，不是节点问题。",
+        )
 
     api_checked = [r for r in results if r.get("source") == "api"]
     api_success = [r for r in api_checked if r.get("success")]

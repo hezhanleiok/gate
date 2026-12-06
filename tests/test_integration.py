@@ -152,7 +152,7 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert nodes_text.strip() == (
-        "104.18.17.82:443#日本-住宅-01$sstp://vpn:vpn@203.0.113.9:443"
+        "104.18.17.82:443#日本-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443"
     )
 
     assert (tmp_path / "public" / "pool.json").exists()

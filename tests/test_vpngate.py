@@ -331,6 +331,96 @@ def test_build_attempts_prefers_ip_and_falls_back_to_host():
     ]
 
 
+def test_build_attempts_defaults_to_hostname_then_ip():
+    """默认走 v1 验证过的主机名路径，IP 只做兜底。"""
+    cfg = make_config(prefer_ip=False)
+    entry = {"host": "vpn1.opengw.net", "ip": "126.0.0.1", "port": 1256}
+    assert vpngate.build_attempts(entry, cfg) == [
+        ("vpn1.opengw.net", 1256),
+        ("126.0.0.1", 1256),
+    ]
+
+
+def test_build_attempts_single_target_when_no_ip():
+    cfg = make_config(prefer_ip=False)
+    entry = {"host": "vpn1.opengw.net", "ip": "", "port": 443}
+    assert vpngate.build_attempts(entry, cfg) == [("vpn1.opengw.net", 443)]
+
+
+def test_check_one_retries_alternate_host_on_failure(monkeypatch):
+    cfg = make_config(prefer_ip=False)
+    calls = []
+
+    def fake_request(worker_base, host, port, config):
+        calls.append(host)
+        if host == "vpn1.opengw.net":
+            return {"success": False, "error": "handshake timeout", "colo": "NRT"}, None, "ok"
+        return {"success": True, "responseTime": 90, "colo": "NRT", "exit": {}}, None, "ok"
+
+    monkeypatch.setattr(vpngate, "_request_check", fake_request)
+    result = vpngate.check_one({"host": "vpn1.opengw.net", "ip": "126.0.0.1", "port": 1256}, cfg)
+
+    assert calls == ["vpn1.opengw.net", "126.0.0.1"]
+    assert result["success"] is True
+    assert result["endpoint"] == "126.0.0.1:1256"
+    assert result["attempts"] == 2
+
+
+def test_check_one_stops_after_success(monkeypatch):
+    cfg = make_config(prefer_ip=False)
+    calls = []
+
+    def fake_request(worker_base, host, port, config):
+        calls.append(host)
+        return {"success": True, "responseTime": 50, "colo": "NRT", "exit": {}}, None, "ok"
+
+    monkeypatch.setattr(vpngate, "_request_check", fake_request)
+    result = vpngate.check_one({"host": "vpn1.opengw.net", "ip": "126.0.0.1", "port": 1256}, cfg)
+
+    assert calls == ["vpn1.opengw.net"]
+    assert result["endpoint"] == "vpn1.opengw.net:1256"
+
+
+def test_run_canary_aborts_when_worker_egress_blocked(monkeypatch):
+    def fake_request(worker_base, host, port, config):
+        return (
+            {"success": False, "colo": "SIN", "error": "TCP Loop detected, contact us if this doesn't seem right."},
+            None,
+            "ok",
+        )
+
+    monkeypatch.setattr(vpngate, "_request_check", fake_request)
+    candidates = [
+        {"host": f"vpn{i}.opengw.net", "ip": f"1.1.1.{i}", "port": 443} for i in range(3)
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.run_canary(candidates, make_config())
+    assert excinfo.value.code == 2
+
+
+def test_run_canary_continues_when_failures_are_node_level(monkeypatch):
+    def fake_request(worker_base, host, port, config):
+        return {"success": False, "colo": "NRT", "error": "sstp handshake timeout"}, None, "ok"
+
+    monkeypatch.setattr(vpngate, "_request_check", fake_request)
+    candidates = [{"host": "a.opengw.net", "ip": "1.1.1.1", "port": 443}]
+    out = vpngate.run_canary(candidates, make_config())
+    assert out[0]["success"] is False
+    assert out[0]["colo"] == "NRT"
+
+
+def test_summarize_failures_counts_reason_and_colo():
+    results = [
+        {"success": False, "error": "TCP Loop detected", "colo": "SIN"},
+        {"success": False, "error": "TCP Loop detected", "colo": "SIN"},
+        {"success": False, "error": "timeout", "colo": "NRT"},
+        {"success": True, "error": None, "colo": "NRT"},
+    ]
+    errors, colos = vpngate.summarize_failures(results)
+    assert errors[0] == ("TCP Loop detected", 2)
+    assert colos[0] == ("SIN", 2)
+
+
 # ---------------------------------------------------------------------------
 # 分类：多信号
 # ---------------------------------------------------------------------------

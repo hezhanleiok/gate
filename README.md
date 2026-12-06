@@ -12,7 +12,7 @@
 - 只用 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测，支持多个检测 Worker 轮换
 - Cloudflare Worker 返回真实出口 IP、ASN、机房/住宅属性、延迟
 - 住宅/机房判定用**多信号投票**（Worker 标记 + ip-api 的 hosting/proxy + 机房 ASN 表 + 运营商关键字），并给出置信度
-- 入口池只保留 Cloudflare 网段，再逐个实测落点与握手，剔除会把你送到远机房的入口
+- 入口池只保留 Cloudflare 网段；支持用 `edge_hosts.txt` 固定「你自己实测过」的入口，避免被送到远机房
 - 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、候选池（`pool.json`）和 4 份订阅文件
 - 源站失败自动回退镜像；检测整体失败或成功率异常时**拒绝发布**，不会用空结果覆盖上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
@@ -30,8 +30,7 @@ GitHub Actions (手动或 cron)
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port
         │     主机名优先，失败再换 IP 重试一次
         ├─ 多信号判定住宅 / 机房 / 未知，按稳定性与延迟排序
-        ├─ 过滤 Cloudflare 入口池（静态池 + 优选 API）
-        ├─ 用本轮活节点逐个探测入口，只留落点/握手最优的
+        ├─ 过滤 Cloudflare 入口池（`edge_hosts.txt` 固定清单，或静态池 + 优选 API）
         └─ 生成 public/{data.json,pool.json,index.html,nodes*.txt}
                     │
                     └─ GitHub Pages → nodes.txt 作为 edgetunnel 的「自定义优选 IP」
@@ -104,15 +103,45 @@ on:
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `30` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `15` | 每个国家/地区写入 `nodes.txt` 的机房节点上限 |
 | `MAX_UNKNOWN_PER_COUNTRY` | `5` | 每个国家/地区写入 `nodes.txt` 的未知节点上限 |
-| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义入口池，逗号分隔，可带端口，如 `a.com:443,b.com:8443`；非 Cloudflare 网段的会被剔除 |
+| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义入口池，逗号分隔，可带端口，如 `a.com:443,b.com:8443`；非 Cloudflare 网段的会被剔除。设了就只用手填的入口，不再混入优选 API |
+| `EDGE_HOSTS_FILE` | `edge_hosts.txt` | 本机实测固定的入口清单文件；存在时优先它，同样不混入优选 API |
 | `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；每行一个 `IP:端口` 或 IPv6，逗号分隔多个 |
 | `EDGE_VERIFY` | `1` | 对入口做一次 TCP 连通性抽查，剔除连不上的 |
-| `EDGE_PROBE` | `1` | 用本轮刚测活的节点当探针，逐个入口实测落点与握手耗时，只保留接近最优的入口 |
-| `EDGE_PROBE_MARGIN_MS` | `700` | 实测握手比最优入口慢超过该值就剔除（默认能滤掉 LAX/SJC 这类远机房） |
+| `EDGE_PROBE` | `0` | 本机跑流水线时才开：用刚测活的节点当探针，逐入口实测落点与握手。**在 GitHub Actions 里开它没用**，原因见下 |
+| `EDGE_PROBE_MARGIN_MS` | `700` | 实测握手比最优入口慢超过该值就剔除 |
 | `EDGE_PROBE_MIN_HOLD` | `3` | 至少保留多少个入口，避免全部被剔光 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_MIRROR` | 官方 API / 内置镜像 | 数据源，一般不用改 |
 | `NODES_URL` | 自动推导 | 仅用于日志与派生地址；默认按 `GITHUB_REPOSITORY` 推导 |
+
+### 入口优选要在你自己的电脑上做
+
+`nodes.txt` 每行开头的入口 IP，决定了你连到 Cloudflare 的**哪个机房**。同一个 Cloudflare IP，
+从你家宽带连过去和从 GitHub 机房连过去会落到完全不同的机房——实测同一批 13 个入口：
+
+| 入口 | 你家宽带落点 | 握手耗时 |
+| :--- | :--- | ---: |
+| `172.67.74.102:443` | 香港 HKG | 1.04 s |
+| `104.18.31.133:443` | 香港 HKG | 1.03 s |
+| `104.20.29.222:443` | 香港 HKG | 1.30 s |
+| `172.66.0.172:443` | 洛杉矶 LAX | 3.52 s |
+| `104.17.145.145:443` | 圣何塞 SJC | 3.93 s |
+
+但 GitHub 的 runner 在弗吉尼亚，它测出来正好相反：会保留 LAX/SJC、剔掉 HKG。
+所以 `EDGE_PROBE` 默认关闭，别在 Actions 里开。
+
+正确做法是**测一次、固定在 `edge_hosts.txt`**：
+
+```bash
+# 1) 本机测一轮，自动挑出落点最好、RTT 最低的入口并写文件
+CHECK_WORKER=abc.workers.dev python tools/probe_edges_local.py --write
+
+# 2) 提交后流水线直接用它（文件里的入口不会再混入优选 API 的 IP）
+git add edge_hosts.txt && git commit -m "chore: 固定本机实测入口" && git push
+```
+
+换网络环境（换宽带、换城市、换运营商）后重跑一遍即可。不写 `--write` 时只打印排名和一行
+`EDGE_HOSTS=...`，可以直接贴进仓库变量。
 
 ## 产物说明
 
@@ -233,8 +262,8 @@ A：VPN Gate 免费节点本身不稳定，且 Cloudflare 免费套餐的 CPU �
 **Q：`data.json` 里的住宅/机房准不准**
 A：多信号投票结果，不是权威判定。`confidence` 越低越不可靠；`unknown` 表示既没有机房信号也没有住宅信号。
 
-**Q：为什么每次订阅里的入口 IP 不一样**
-A：入口会按本轮实测结果排序后轮流分配。同一条线路访问不同 Cloudflare IP 可能落到不同机房（比如香港 vs 洛杉矶），握手时间能差一倍；`EDGE_PROBE=0` 可以关掉筛选，`EDGE_HOSTS` 可以固定成你自己测好的入口。
+**Q：为什么订阅里的入口 IP 都差不多，换了 IP 会不会更快**
+A：入口决定你连到哪个 Cloudflare 机房（香港 / 洛杉矶 / 圣何塞），握手能差 1 秒以上，但**落到哪个机房只取决于你自己的宽带出口**，GitHub 机房测不出来。用 `python tools/probe_edges_local.py --write` 在本机测一次，结果写进 `edge_hosts.txt` 后就固定下来，流水线不会再混入优选 API 的 IP。
 
 **Q：为什么订阅里有节点连不上**
 A：`nodes.txt` 里的「入口」是 Cloudflare 边缘地址，只影响连 Worker 的那一跳；真正的 SSTP 上游是每行末尾的 `$sstp://` 部分。入口已按 Cloudflare 网段过滤，但节点本身随时会下线，所以订阅需要定时更新。

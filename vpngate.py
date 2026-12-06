@@ -122,6 +122,11 @@ DEFAULT_EDGE_HOSTS = [
     "104.20.29.222:443",
 ]
 
+# 本机实测后固定下来的入口清单（tools/probe_edges_local.py 生成）。
+# 有这个文件时优先用它，不再混入优选 API 的 IP：不同 Cloudflare IP 会把你送到不同机房，
+# 而「送到哪个机房」只取决于你自己的宽带出口，GitHub 机房测不出来。
+DEFAULT_EDGE_HOSTS_FILE = "edge_hosts.txt"
+
 # 机房 ASN（数字），用于多信号投票。
 HOSTING_ASNS = frozenset(
     {
@@ -406,6 +411,18 @@ def split_endpoint(endpoint: str) -> tuple[str, int]:
     return host, int(port)
 
 
+def read_edge_hosts_file(path: str) -> str:
+    """读取本机实测后固定下来的入口清单；每行一个入口，`#` 开头是注释。"""
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = [line.strip() for line in handle]
+    except OSError:
+        return ""
+    return "\n".join(line for line in lines if line and not line.startswith("#"))
+
+
 def parse_edge_hosts(raw: str) -> list[str]:
     endpoints: list[str] = []
     seen: set[str] = set()
@@ -474,9 +491,10 @@ class Config:
     enable_intel: bool
     edge_verify: bool
     pool_url: str
-    edge_probe: bool = True
+    edge_probe: bool = False
     edge_probe_margin_ms: int = 700
     edge_probe_min_hold: int = 3
+    edge_hosts_locked: bool = False
 
     @property
     def worker_base(self) -> str:
@@ -504,7 +522,12 @@ class Config:
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
         if not static_raw:
             static_raw = os.environ.get("EDGE_HOSTS", "").strip()
+        if not static_raw:
+            static_raw = read_edge_hosts_file(os.environ.get("EDGE_HOSTS_FILE", DEFAULT_EDGE_HOSTS_FILE))
+            if static_raw:
+                log("EDGE POOL", f"使用 {DEFAULT_EDGE_HOSTS_FILE} 里固定的入口清单（本机实测优选）")
         edge_hosts = parse_edge_hosts(static_raw) if static_raw else []
+        edge_hosts_locked = bool(edge_hosts)
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
@@ -550,9 +573,12 @@ class Config:
             enable_intel=_env_bool("ENABLE_IP_INTEL", True),
             edge_verify=_env_bool("EDGE_VERIFY", True),
             pool_url=pool_url,
-            edge_probe=_env_bool("EDGE_PROBE", True),
+            # 入口实测只在你自己的网络里才有意义：从 GitHub 机房测出来的是 CI→Cloudflare
+            # 的路径，会把「对你最快」的入口筛掉。默认关闭，本机跑流水线时再开。
+            edge_probe=_env_bool("EDGE_PROBE", False),
             edge_probe_margin_ms=_env_int("EDGE_PROBE_MARGIN_MS", 700),
             edge_probe_min_hold=_env_int("EDGE_PROBE_MIN_HOLD", 3, minimum=1),
+            edge_hosts_locked=edge_hosts_locked,
         )
 
 
@@ -1676,7 +1702,12 @@ def get_combined_edge_hosts(
     session: requests.Session,
     probe_target: str | None = None,
 ) -> list[str]:
-    api_endpoints = fetch_optimal_endpoints(cfg, session)
+    if cfg.edge_hosts_locked:
+        # 已经有本机实测固定的入口清单，就不再混入优选 API 的 IP：
+        # 那些 IP 可能把你送到完全不同的机房，反而把最好的入口稀释掉。
+        api_endpoints: list[str] = []
+    else:
+        api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined, dropped = filter_edge_hosts(
         list(cfg.edge_hosts) + api_endpoints,
         verify=cfg.edge_verify,

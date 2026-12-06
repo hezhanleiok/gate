@@ -573,7 +573,7 @@ def test_build_outputs_stats_and_country_grouping():
         raw_count=10,
         sstp_count=8,
         source="vpngate.net/api/iphone",
-        worker_host="worker.example.com",
+        worker_host="w1.gate-runner.workers.dev",
         duration_s=12.34,
         timed_out=0,
         extra={"candidates": 8, "pool_size": 12, "community_seen": 30},
@@ -609,3 +609,67 @@ def test_atomic_write_text(tmp_path):
 def test_time_parsing_accepts_legacy_and_iso_formats():
     assert vpngate.parse_time("2026-12-06 03:14 UTC") == vpngate.parse_time("2026-12-06T03:14:00Z")
     assert vpngate.parse_time("not-a-time") is None
+
+
+# ---------------------------------------------------------------------------
+# 本机实测固定的入口清单（edge_hosts.txt）
+# ---------------------------------------------------------------------------
+def test_read_edge_hosts_file_skips_comments_and_blanks(tmp_path):
+    path = tmp_path / "edge_hosts.txt"
+    path.write_text("# 注释行\n104.18.17.82:443\n\n172.67.74.102:443\n", encoding="utf-8")
+    raw = vpngate.read_edge_hosts_file(str(path))
+    assert vpngate.parse_edge_hosts(raw) == ["104.18.17.82:443", "172.67.74.102:443"]
+
+
+def test_read_edge_hosts_file_missing_returns_empty(tmp_path):
+    assert vpngate.read_edge_hosts_file(str(tmp_path / "nope.txt")) == ""
+    assert vpngate.read_edge_hosts_file("") == ""
+
+
+def test_config_locks_edge_hosts_when_file_present(monkeypatch, tmp_path):
+    (tmp_path / "edge_hosts.txt").write_text("104.18.17.82:443\n104.20.29.222:443\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CHECK_WORKER", "w1.gate-runner.workers.dev")
+    monkeypatch.delenv("EDGE_HOSTS", raising=False)
+    monkeypatch.delenv("HOSTS_ENTRY", raising=False)
+
+    cfg = vpngate.Config.load()
+
+    assert cfg.edge_hosts == ("104.18.17.82:443", "104.20.29.222:443")
+    assert cfg.edge_hosts_locked is True
+
+
+def test_config_without_fixed_edges_falls_back_to_defaults(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CHECK_WORKER", "w1.gate-runner.workers.dev")
+    monkeypatch.delenv("EDGE_HOSTS", raising=False)
+    monkeypatch.delenv("HOSTS_ENTRY", raising=False)
+
+    cfg = vpngate.Config.load()
+
+    assert cfg.edge_hosts_locked is False
+    assert cfg.edge_hosts[0] in vpngate.DEFAULT_EDGE_HOSTS
+
+
+def test_edge_probe_is_off_by_default(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CHECK_WORKER", "w1.gate-runner.workers.dev")
+    monkeypatch.delenv("EDGE_PROBE", raising=False)
+
+    assert vpngate.Config.load().edge_probe is False
+
+
+def test_locked_edge_hosts_skip_optimal_api(monkeypatch):
+    cfg = make_config(edge_hosts_locked=True)
+    calls = []
+
+    def fake_fetch(config, session):
+        calls.append("api")
+        return ["172.66.0.118:443"]
+
+    monkeypatch.setattr(vpngate, "fetch_optimal_endpoints", fake_fetch)
+
+    hosts = vpngate.get_combined_edge_hosts(cfg, object())
+
+    assert calls == []
+    assert hosts == ["104.18.17.82:443"]

@@ -495,6 +495,9 @@ class Config:
     edge_probe_margin_ms: int = 700
     edge_probe_min_hold: int = 3
     edge_hosts_locked: bool = False
+    # 把检测请求钉到这些 Cloudflare 入口 IP 上。留空 = 按 Worker 域名连接，
+    # 那样 Worker 会在「离调用者最近」的机房执行，测出来的握手耗时和你没关系。
+    check_via: tuple[str, ...] = ()
 
     @property
     def worker_base(self) -> str:
@@ -579,6 +582,11 @@ class Config:
             edge_probe_margin_ms=_env_int("EDGE_PROBE_MARGIN_MS", 700),
             edge_probe_min_hold=_env_int("EDGE_PROBE_MIN_HOLD", 3, minimum=1),
             edge_hosts_locked=edge_hosts_locked,
+            check_via=tuple(
+                endpoint
+                for endpoint in (normalize_endpoint(x) for x in _split_env("CHECK_VIA"))
+                if endpoint
+            ),
         )
 
 
@@ -1282,7 +1290,10 @@ def build_attempts(entry: dict[str, Any], cfg: Config) -> list[tuple[str, int]]:
 
 
 def _request_check(worker_base: str, host: str, port: int, cfg: Config) -> tuple[dict[str, Any] | None, str | None, str]:
-    url = worker_base + quote(f"{host}:{port}", safe="")
+    target = f"{host}:{port}"
+    if cfg.check_via:
+        return _request_check_via_edge(worker_base, target, cfg)
+    url = worker_base + quote(target, safe="")
     try:
         response = thread_session(cfg.concurrency).get(url, timeout=cfg.check_timeout)
     except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
@@ -1295,6 +1306,29 @@ def _request_check(worker_base: str, host: str, port: int, cfg: Config) -> tuple
     except ValueError:
         return None, "Worker 返回了非 JSON 内容", "worker"
     return (payload if isinstance(payload, dict) else None), None, "ok"
+
+
+def _request_check_via_edge(
+    worker_base: str,
+    target: str,
+    cfg: Config,
+) -> tuple[dict[str, Any] | None, str | None, str]:
+    """把检测请求固定到指定入口 IP，让 Worker 在那个机房执行。
+
+    入口 IP 决定请求落到哪个 Cloudflare 机房，而 Worker 就在那里执行、从那里拨 SSTP。
+    想让检测结果代表你自己的线路，就得钉在你实际会用的入口上；只按域名连接时，
+    Worker 会跑在「离调用者最近」的机房（CI 里就是弗吉尼亚），测出来的耗时不代表你。
+    """
+    edges = cfg.check_via
+    start = int(hashlib.sha1(target.encode("utf-8")).hexdigest()[:8], 16) % len(edges)
+    last_error = ""
+    for offset in range(min(len(edges), 2)):
+        edge = edges[(start + offset) % len(edges)]
+        payload = _http_get_via_edge(edge, worker_base, target, cfg.check_timeout)
+        if payload is not None:
+            return payload, None, "ok"
+        last_error = f"经入口 {edge} 连接 Worker 失败"
+    return None, last_error, "edge"
 
 
 def check_one(entry: dict[str, Any], cfg: Config) -> dict[str, Any]:

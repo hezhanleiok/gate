@@ -673,3 +673,100 @@ def test_locked_edge_hosts_skip_optimal_api(monkeypatch):
 
     assert calls == []
     assert hosts == ["104.18.17.82:443"]
+
+
+# ---------------------------------------------------------------------------
+# 检测机位：把请求钉到指定入口 IP，让 Worker 在你要用的机房里执行
+# ---------------------------------------------------------------------------
+def test_config_load_parses_check_via(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "abc.workers.dev")
+    monkeypatch.setenv("CHECK_VIA", "104.18.31.44, 172.67.74.102:8443")
+    monkeypatch.setenv("EDGE_HOSTS", "104.18.17.82:443")
+    monkeypatch.delenv("CHECK_WORKERS", raising=False)
+
+    cfg = vpngate.Config.load()
+
+    assert cfg.check_via == ("104.18.31.44:443", "172.67.74.102:8443")
+
+
+def test_config_load_check_via_empty_by_default(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "abc.workers.dev")
+    monkeypatch.delenv("CHECK_VIA", raising=False)
+    monkeypatch.delenv("CHECK_WORKERS", raising=False)
+
+    assert vpngate.Config.load().check_via == ()
+
+
+def test_request_check_pins_given_edge(monkeypatch):
+    cfg = make_config(check_via=("104.18.31.44:443",))
+    seen = []
+
+    def fake_edge(edge, worker_base, target, timeout):
+        seen.append((edge, worker_base, target, timeout))
+        return {"success": True, "responseTime": 800, "colo": "HKG"}
+
+    monkeypatch.setattr(vpngate, "_http_get_via_edge", fake_edge)
+    payload, error, kind = vpngate._request_check(
+        "https://worker.example.com/check?sstp=vpn:vpn@", "vpn1.opengw.net", 443, cfg
+    )
+
+    assert kind == "ok"
+    assert error is None
+    assert payload["colo"] == "HKG"
+    assert seen == [
+        (
+            "104.18.31.44:443",
+            "https://worker.example.com/check?sstp=vpn:vpn@",
+            "vpn1.opengw.net:443",
+            5.0,
+        )
+    ]
+
+
+def test_request_check_via_edge_falls_back_to_next_entry(monkeypatch):
+    cfg = make_config(check_via=("104.18.31.44:443", "172.67.74.102:443"))
+    calls = []
+
+    def fake_edge(edge, worker_base, target, timeout):
+        calls.append(edge)
+        return None if len(calls) == 1 else {"success": True, "responseTime": 900}
+
+    monkeypatch.setattr(vpngate, "_http_get_via_edge", fake_edge)
+    payload, error, kind = vpngate._request_check(
+        "https://worker.example.com/check?sstp=vpn:vpn@", "vpn1.opengw.net", 443, cfg
+    )
+
+    assert kind == "ok" and payload["success"] is True
+    assert len(calls) == 2
+    assert calls[0] != calls[1]
+
+
+def test_request_check_via_edge_reports_after_two_failures(monkeypatch):
+    cfg = make_config(check_via=("104.18.31.44:443", "172.67.74.102:443"))
+    monkeypatch.setattr(vpngate, "_http_get_via_edge", lambda *args, **kwargs: None)
+
+    payload, error, kind = vpngate._request_check(
+        "https://worker.example.com/check?sstp=vpn:vpn@", "vpn1.opengw.net", 443, cfg
+    )
+
+    assert payload is None
+    assert kind == "edge"
+    assert "连接 Worker 失败" in error
+
+
+def test_check_one_marks_edge_failure_without_retrying(monkeypatch):
+    cfg = make_config(prefer_ip=False, check_via=("104.18.31.44:443",))
+    calls = []
+
+    def fake_request(worker_base, host, port, config):
+        calls.append(host)
+        return None, "经入口 104.18.31.44:443 连接 Worker 失败", "edge"
+
+    monkeypatch.setattr(vpngate, "_request_check", fake_request)
+    result = vpngate.check_one({"host": "vpn1.opengw.net", "ip": "126.0.0.1", "port": 1256}, cfg)
+
+    assert calls == ["vpn1.opengw.net"]
+    assert result["success"] is False
+    assert result["error_kind"] == "edge"
+    assert result["worker_error"] is False
+    assert "104.18.31.44:443" in result["error"]

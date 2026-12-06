@@ -5,37 +5,62 @@ name: VPN Gate Node Check
 #
 # on:
 #   schedule:
-#     - cron: '*/30 * * * *'
+#     - cron: '18 */2 * * *'
 
 on:
+  schedule:
+    - cron: '18 */2 * * *'   # 每 2 小时运行一次
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（0 = 全部）'
+        description: '本次最多检测多少个候选节点（0 = 使用 MAX_CANDIDATES）'
         required: false
         default: '0'
       concurrency:
-        description: '并发数（建议 16–32）'
+        description: '并发数（建议 16–24）'
         required: false
-        default: '32'
+        default: '24'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
         default: '25'
+      extra_workers:
+        description: '额外的检测 Worker（可选，逗号分隔的 host 或完整地址）'
+        required: false
+        default: ''
+      edge_hosts:
+        description: '这次用的 Cloudflare 入口（逗号或换行分隔，格式 IP 或 IP:443；留空 = 用仓库里的 edge_hosts.txt）'
+        required: false
+        default: ''
 
 permissions:
   contents: read
   pages: write
   id-token: write
+  # 重跑时需要用 gh api 删掉上一轮遗留的 github-pages 产物，否则同名产物会变成 2 个，
+  # deploy-pages 会报 "Multiple artifacts named github-pages were unexpectedly found"
+  actions: write
 
 concurrency:
   group: gate-check
   cancel-in-progress: false
 
+env:
+  # 单轮候选上限：候选池 + 社区池可能上千条，单轮只挑最有希望的。
+  MAX_CANDIDATES: '400'
+  # 官方节点成功率阈值：低于它说明检测端或网络异常，宁可保留上一次的产物。
+  MIN_SUCCESS_RATIO: '0.15'
+  MIN_SUCCESS_COUNT: '5'
+  COMMUNITY_MAX_AGE_HOURS: '72'
+  HISTORY_TTL_HOURS: '48'
+  # 手动 Run workflow 时可以直接粘贴本机优选出来的入口（不用改仓库文件）；
+  # 留空就用仓库里的 edge_hosts.txt，Schedule 触发时也是这个行为。
+  EDGE_HOSTS: ${{ inputs.edge_hosts }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -62,13 +87,62 @@ jobs:
           fi
           echo "检测域名已配置：${DOMAIN}"
 
+      - name: Worker health check
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EXTRA_WORKERS: ${{ github.event.inputs.extra_workers }}
+        run: |
+          set -u
+          probe() {
+            local base="$1"
+            local out
+            out=$(curl -sS --max-time 25 "${base}/check?sstp=vpn:vpn@1.1.1.1:443" || true)
+            echo "--- ${base} ---"
+            echo "${out:0:400}"
+            if printf '%s' "${out}" | grep -qi 'tcp loop detected'; then
+              echo "::warning::${base} 返回 TCP Loop detected：该 colo 出站被拒，本轮结果可能为 0。可换一个 Worker 或等待下次调度。"
+            fi
+          }
+          probe "https://${DOMAIN}"
+          if [ -n "${EXTRA_WORKERS}" ]; then
+            echo "${EXTRA_WORKERS}" | tr ',' '\n' | while read -r w; do
+              w=$(echo "${w}" | xargs)
+              [ -z "${w}" ] && continue
+              case "${w}" in
+                http*) probe "${w%/}" ;;
+                *) probe "https://${w}" ;;
+              esac
+            done
+          fi
+
+      - name: Build worker list
+        id: workers
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+          EXTRA_WORKERS: ${{ github.event.inputs.extra_workers }}
+        run: |
+          primary="https://${DOMAIN}/check?sstp=vpn:vpn@"
+          list="${primary}"
+          if [ -n "${EXTRA_WORKERS}" ]; then
+            echo "${EXTRA_WORKERS}" | tr ',' '\n' | while read -r w; do
+              w=$(echo "${w}" | xargs)
+              [ -z "${w}" ] && continue
+              case "${w}" in
+                http*) echo "${w%/}/check?sstp=vpn:vpn@" ;;
+                *) echo "https://${w}/check?sstp=vpn:vpn@" ;;
+              esac
+            done > /tmp/extra.txt
+            while read -r line; do list="${list},${line}"; done < /tmp/extra.txt
+          fi
+          echo "check_workers=${list}" >> "$GITHUB_OUTPUT"
+          echo "检测端点数量：$(echo "${list}" | tr ',' '\n' | wc -l)"
+
       - name: Run pipeline
         env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+          CHECK_WORKERS: ${{ steps.workers.outputs.check_workers }}
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '24' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
-          MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled
@@ -114,6 +188,23 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      - name: Clean stale pages artifacts
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name == "github-pages") | .id')
+          if [ -z "$ids" ]; then
+            echo "没有遗留的 github-pages 产物"
+            exit 0
+          fi
+          for id in $ids; do
+            echo "删除遗留产物 $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -121,9 +212,30 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+
+      # Pages 偶尔会返回 "Deployment failed, try again later"（GitHub 侧临时故障），
+      # 自动退避重试一次，避免整轮检测白跑。
+      - name: Wait before deploy retry
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
+      - name: Fail if deploy still failed
+        if: steps.deployment.outcome == 'failure' && steps.deployment_retry.outcome == 'failure'
+        run: |
+          echo "两次部署都失败，请到 Actions 页面新开一轮 Run workflow。" >&2
+          exit 1
 
       - name: Show site URL
         run: |
           echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
+          echo "全量节点：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.all.txt"
+          echo "住宅节点：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.residential.txt"
+          echo "机房节点：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.datacenter.txt"
           echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"

@@ -150,7 +150,7 @@
 
     <footer>
       <div>订阅地址：<code id="sub-url">…</code></div>
-      <div id="foot">本页面每 5 分钟自动检查一次更新；数据仅供参考，节点可用性与出口属性可能随时变化。</div>
+      <div id="foot">本页面每 5 分钟检查一次是否有新数据；数据由 GitHub Actions 定时生成，节点可用性与出口属性可能随时变化。</div>
     </footer>
   </div>
   <div class="toast" id="toast"></div>
@@ -213,7 +213,8 @@
           ['住宅出口', s.residential_est != null ? s.residential_est : 0],
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
           ['已检测', s.checked != null ? s.checked : 0],
-          ['失败', s.failed != null ? s.failed : 0],
+          ['候选池', s.pool_size != null ? s.pool_size : 0],
+          ['社区候选', s.community_seen != null ? s.community_seen : 0],
           ['耗时', (d.duration_s != null ? d.duration_s : '?') + 's']
         ];
         document.getElementById('stats').innerHTML = items.map(function (it) {
@@ -297,7 +298,7 @@
         });
         document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个可用节点，每 5 分钟自动刷新。';
+          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个可用节点，页面每 5 分钟检查一次更新。';
       }
 
       function load() {

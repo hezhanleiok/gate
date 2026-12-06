@@ -654,7 +654,10 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             return rows, "github-mirror"
     except Exception as exc:  # noqa: BLE001
         log("VPN GATE", f"回退镜像也失败: {exc}")
-    die("VPN GATE", "官方 API 与回退镜像均不可用，数据源完全失败")
+    # 两种官方源都拿不到时不要直接退出：本机（尤其国内）经常连不上 vpngate.net，
+    # 但仓库里已经发布的 pool.json 是能下载的。交给 main 判断手上还有没有候选。
+    log("VPN GATE", "官方 API 与回退镜像均不可用，改用已有的候选池")
+    return [], "unavailable"
 
 
 def parse_csv(text: str) -> list[dict[str, Any]]:
@@ -2039,15 +2042,20 @@ def main() -> None:
 
     rows, source = fetch_vpngate(cfg, session)
     raw_count = len(rows)
-    if raw_count == 0:
-        die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")
-
-    sstp_nodes = to_sstp_nodes(rows)
+    sstp_nodes = to_sstp_nodes(rows) if raw_count else []
     sstp_count = len(sstp_nodes)
-    if sstp_count == 0:
-        die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     previous = load_previous_pool(cfg, session)
+    if not sstp_nodes and not previous:
+        if raw_count == 0:
+            die("VPN GATE", "VPN Gate 官方 API、回退镜像和已有候选池都不可用，拒绝生成空结果")
+        die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点，且没有已有候选池")
+    if not sstp_nodes:
+        log(
+            "VPN GATE",
+            f"官方源不可用（{source}），本轮只用已有候选池 + 社区源（历史 {len(previous)} 条）",
+        )
+
     community = harvest_community(cfg, session)
     if community:
         community = dedupe_nodes(community)

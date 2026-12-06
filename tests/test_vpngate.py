@@ -770,3 +770,17 @@ def test_check_one_marks_edge_failure_without_retrying(monkeypatch):
     assert result["error_kind"] == "edge"
     assert result["worker_error"] is False
     assert "104.18.31.44:443" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# 数据源降级：本机连不上 vpngate.net 时用已发布的候选池继续
+# ---------------------------------------------------------------------------
+def test_fetch_vpngate_degrades_instead_of_dying():
+    class Boom:
+        def get(self, url, timeout=None):
+            raise RuntimeError("no route to host")
+
+    rows, source = vpngate.fetch_vpngate(make_config(), Boom())
+
+    assert rows == []
+    assert source == "unavailable"

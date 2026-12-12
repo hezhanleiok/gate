@@ -1,23 +1,24 @@
 name: VPN Gate Node Check
 
-# 模板仓库默认不配置定时任务：需要自动更新时，把下面的注释替换成你自己的 cron。
-# 注意：GitHub 调度最小间隔约 5 分钟，但通常会延迟几分钟；仓库连续 60 天无提交会让定时任务自动停用。
+# 模板仓库默认不配置定时任务：需要自动更新时，把下面三行的注释取消并按需调整 cron。
+# 额度建议：Cloudflare Workers 免费额度为 10 万次/天，建议设为每 2~4 小时运行一次（例如 '0 */2 * * *'），
+# 单次检测约消耗 150~200 次请求，全天仅占约 2% 免费额度；仓库连续 60 天无提交会让定时任务自动停用。
 #
 # on:
 #   schedule:
-#     - cron: '*/30 * * * *'
+#     - cron: '0 */2 * * *'
 
 on:
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（0 = 全部）'
+        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
         required: false
-        default: '0'
+        default: '150'
       concurrency:
-        description: '并发数（建议 16–32）'
+        description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
-        default: '32'
+        default: '20'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
@@ -36,15 +37,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
@@ -65,9 +63,11 @@ jobs:
       - name: Run pipeline
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          CHECK_RETRIES: '1'
+          EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 
@@ -112,16 +112,27 @@ jobs:
           exit 1
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact propagation
+        run: sleep 5
+
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Show site URL
         run: |

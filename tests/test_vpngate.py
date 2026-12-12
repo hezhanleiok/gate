@@ -105,6 +105,19 @@ def test_parse_edge_hosts_dedupes_and_skips_invalid():
     assert result == ["a.com:443", "b.com:8443"]
 
 
+@pytest.mark.parametrize(
+    "endpoint,expected",
+    [
+        ("a.example.com:443", ("a.example.com", 443)),
+        ("a.example.com:8443", ("a.example.com", 8443)),
+        ("[2001:db8::1]:8443", ("2001:db8::1", 8443)),
+        ("onlyhost", ("onlyhost", 443)),
+    ],
+)
+def test_split_host_port(endpoint, expected):
+    assert vpngate.split_host_port(endpoint) == expected
+
+
 # ---------------------------------------------------------------------------
 # CSV / 镜像解析
 # ---------------------------------------------------------------------------
@@ -192,6 +205,7 @@ def test_dedupe_and_prioritize():
         Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1),
         Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP", ping=None, score=5),
         Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1),
+        Node("b-alias.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=99, score=9),
         Node("c.opengw.net", 443, "1.1.1.3", "Japan", "JP", ping=20, score=3),
     ]
     unique = vpngate.dedupe_nodes(nodes)
@@ -249,13 +263,120 @@ def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
     ]}}}
-    cfg = make_config()
+    cfg = make_config(edge_per_node=1)
     text = vpngate.build_nodes_text(data, ["edge.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert len(lines) == 1
     assert "#" in lines[0]
     remark = lines[0].split("#", 1)[1].split("$", 1)[0]
     assert "#" not in remark and "$" not in remark
+
+
+def test_build_nodes_text_multi_edge_for_residential_and_fast():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "count": 3,
+                "nodes": [
+                    {"host": "res.opengw.net", "port": 443, "residential": "residential", "latency_ms": 2000},
+                    {"host": "fast-dc.opengw.net", "port": 443, "residential": "datacenter", "latency_ms": 200},
+                    {"host": "slow-dc.opengw.net", "port": 443, "residential": "datacenter", "latency_ms": 2000},
+                ],
+            }
+        }
+    }
+    cfg = make_config(edge_per_node=2, fast_latency_ms=1500)
+    edges = ["e1.example.com:443", "e2.example.com:8443", "e3.example.com:443"]
+    lines = vpngate.build_nodes_text(data, edges, cfg).strip().splitlines()
+    assert len(lines) == 5
+    assert lines[0].startswith("e1.example.com:443#日本-住宅-01-线1$sstp://vpn:vpn@res.opengw.net:443")
+    assert lines[1].startswith("e2.example.com:8443#日本-住宅-01-线2$sstp://vpn:vpn@res.opengw.net:443")
+    assert lines[2].startswith("e3.example.com:443#日本-机房-01-线1$sstp://vpn:vpn@fast-dc.opengw.net:443")
+    assert lines[3].startswith("e1.example.com:443#日本-机房-01-线2$sstp://vpn:vpn@fast-dc.opengw.net:443")
+    assert lines[4].startswith("e2.example.com:8443#日本-机房-02$sstp://vpn:vpn@slow-dc.opengw.net:443")
+
+
+def test_check_one_retries_and_recovers(monkeypatch):
+    calls = {"count": 0}
+    node = Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP")
+
+    def fake_once(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {"success": False, "error": "timeout"}
+        return {"success": True, "latency_ms": 80}
+
+    monkeypatch.setattr(vpngate, "_check_once", fake_once)
+    res = vpngate.check_one(node, None, "https://w.example/check?sstp=vpn:vpn@", 5.0, retries=1, retry_delay=0.0)
+    assert res["success"] is True
+    assert calls["count"] == 2
+
+
+def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
+    mapping = {
+        "slow.443:443": ("slow.443:443", 443, True, 300),
+        "fast.443:443": ("fast.443:443", 443, True, 40),
+        "dead.443:443": ("dead.443:443", 443, False, None),
+        "fast.8443:8443": ("fast.8443:8443", 8443, True, 50),
+        "slow.8443:8443": ("slow.8443:8443", 8443, True, 200),
+    }
+    monkeypatch.setattr(vpngate, "probe_one_edge", lambda ep, timeout: mapping[ep])
+    result = vpngate.probe_edge_hosts(list(mapping.keys()), 2.0)
+    assert result == ["fast.443:443", "fast.8443:8443", "slow.443:443", "slow.8443:8443"]
+
+
+def test_probe_one_edge_validates_cf_trace_and_rejects_403(monkeypatch):
+    class FakeSock:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self._sent = b""
+            self._done = False
+
+        def settimeout(self, _):
+            pass
+
+        def sendall(self, data: bytes):
+            self._sent += data
+
+        def recv(self, _):
+            if self._done:
+                return b""
+            self._done = True
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    sent_hosts = []
+
+    def make_conn(payload: bytes):
+        def _conn(addr, timeout=None):
+            sock = FakeSock(payload)
+            orig_sendall = sock.sendall
+
+            def capture(data: bytes):
+                orig_sendall(data)
+                sent_hosts.append((addr, data.decode("ascii", "ignore")))
+
+            sock.sendall = capture
+            return sock
+
+        return _conn
+
+    monkeypatch.setattr(vpngate.socket, "create_connection", make_conn(b"HTTP/1.1 200 OK\r\nserver: cloudflare\r\n\r\nh=1\ncolo=NRT\n"))
+    ep, port, ok, ms = vpngate.probe_one_edge("104.16.132.229:80", 2.0)
+    assert ok is True and port == 80 and ms is not None
+    assert "Host: cloudflare.com" in sent_hosts[-1][1]
+
+    monkeypatch.setattr(vpngate.socket, "create_connection", make_conn(b"HTTP/1.1 403 Forbidden\r\nserver: cloudflare\r\ncf-ray: abc\r\n\r\nblocked"))
+    _, _, ok_403, _ = vpngate.probe_one_edge("blocked.example.com:80", 2.0)
+    assert ok_403 is False
+    assert "Host: blocked.example.com" in sent_hosts[-1][1]
 
 
 def test_build_nodes_text_requires_edge_pool():

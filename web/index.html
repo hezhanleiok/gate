@@ -208,7 +208,7 @@
         if (!d) return;
         var s = d.stats || {};
         var items = [
-          ['可用节点', s.success != null ? s.success : 0],
+          ['可用出口', s.success != null ? s.success : 0],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口', s.residential_est != null ? s.residential_est : 0],
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
@@ -216,6 +216,12 @@
           ['失败', s.failed != null ? s.failed : 0],
           ['耗时', (d.duration_s != null ? d.duration_s : '?') + 's']
         ];
+        if (s.exported_nodes != null) {
+          items.splice(1, 0, ['订阅行数', s.exported_nodes]);
+        }
+        if (s.edge_total) {
+          items.push(['活跃入口', (s.edge_alive != null ? s.edge_alive : 0) + '/' + s.edge_total]);
+        }
         document.getElementById('stats').innerHTML = items.map(function (it) {
           return statCard(it[0], it[1]);
         }).join('');

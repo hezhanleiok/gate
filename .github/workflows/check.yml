@@ -1,9 +1,26 @@
 name: VPN Gate Node Check
 
+# 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
+# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
+# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
+
 on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+    inputs:
+      max_nodes:
+        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
+        required: false
+        default: '150'
+      concurrency:
+        description: '并发数（建议 16–24，过高易触发 Worker 限流）'
+        required: false
+        default: '20'
+      timeout:
+        description: '单节点检测超时（秒）'
+        required: false
+        default: '25'
 
 permissions:
   contents: read
@@ -20,18 +37,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: '3.11'
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Get VPN Gate nodes + check via Cloudflare Worker + build page
-        run: python vpngate.py
+      - name: Validate worker secret
         env:
           # 已部署的检测 Worker (不要改动: 检测统一走这里)
           CHECK_WORKER: ${{ secrets.DOMAIN }}
@@ -40,34 +57,87 @@ jobs:
 
       - name: Ensure GitHub Pages is enabled (one-time auto setup)
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/pages")
-          echo "Pages API status: $code"
-          if [ "$code" = "404" ]; then
-            echo "首次运行: 启用 GitHub Pages (source = GitHub Actions, 目录 /public)"
-            curl -sS -X PUT \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d '{"build_type":"workflow","source":{"branches":["main"],"path":"/public"}}' \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/pages"
-            echo
-            sleep 10
+          if [ -z "${DOMAIN}" ]; then
+            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
+            exit 1
           fi
+          echo "检测域名已配置：${DOMAIN}"
+
+      - name: Run pipeline
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
+          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          CHECK_RETRIES: '1'
+          EDGE_PER_NODE: '3'
+          MIN_SUCCESS_RATIO: '0'
+        run: python vpngate.py
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+      - name: Ensure GitHub Pages is enabled
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/pages"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+          status=$(curl -sS -o /tmp/pages.json -w '%{http_code}' "${auth[@]}" "${api}")
+          echo "GET ${api} -> ${status}"
+
+          if [ "${status}" = "200" ]; then
+            echo "GitHub Pages 已启用"
+            exit 0
+          fi
+
+          if [ "${status}" = "404" ]; then
+            # 创建站点必须用 POST，且 workflow 构建类型不接受 source 字段
+            create=$(curl -sS -o /tmp/pages-create.json -w '%{http_code}' -X POST \
+              "${auth[@]}" -H "Content-Type: application/json" \
+              -d '{"build_type":"workflow"}' "${api}")
+            echo "POST ${api} -> ${create}"
+            case "${create}" in
+              201|204|409)
+                echo "GitHub Pages 已启用（或已存在），等待生效"
+                sleep 10
+                exit 0
+                ;;
+              *)
+                echo "::error::自动启用 Pages 失败（HTTP ${create}）。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
+                cat /tmp/pages-create.json 2>/dev/null || true
+                exit 1
+                ;;
+            esac
+          fi
+
+          echo "::error::查询 Pages 状态失败（HTTP ${status}），请检查仓库 Pages 设置或工作流权限。"
+          cat /tmp/pages.json 2>/dev/null || true
+          exit 1
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
         with:
-          path: 'public'
+          path: public
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for artifact propagation
+        run: sleep 5
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Show site URL
-        run: 'echo "site: https://仓库用户名.github.io/gate/ (deploy outcome: ${{ steps.deployment.outcome }})"'
+        run: |
+          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
+          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"

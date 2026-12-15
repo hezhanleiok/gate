@@ -5,8 +5,8 @@ name: VPN Gate Node Check
 # 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
 
 on:
-  # schedule:
-  #   - cron: '0 */2 * * *'
+  schedule:
+    - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -50,7 +50,12 @@ jobs:
 
       - name: Validate worker secret
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
+          # 已部署的检测 Worker (不要改动: 检测统一走这里)
+          CHECK_WORKER: ${{ secrets.DOMAIN }}
+          CHECK_CONCURRENCY: "32"
+          CHECK_TIMEOUT: "90"
+
+      - name: Ensure GitHub Pages is enabled (one-time auto setup)
         run: |
           if [ -z "${DOMAIN}" ]; then
             echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"

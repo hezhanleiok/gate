@@ -652,6 +652,67 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# 优选 API 获取与解析
+# ---------------------------------------------------------------------------
+def fetch_optimal_api_endpoints(api_urls_str):
+    """
+    拉取优选 API，解析如: 172.66.1.179:443#CF 电信优选 格式的内容
+    提取出纯 'IP:端口' (例如 172.66.1.179:443)
+    """
+    if not api_urls_str.strip():
+        return []
+    
+    endpoints = []
+    urls = [u.strip() for u in api_urls_str.split(",") if u.strip()]
+    for url in urls:
+        try:
+            log("OPTIMAL API", f"请求优选 API: {url}")
+            resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code == 200:
+                lines = resp.text.strip().splitlines()
+                count = 0
+                for line in lines:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    # 剥离 # 后的备注，提取 IP:端口
+                    endpoint = line.split("#")[0].strip()
+                    if endpoint:
+                        # 补充缺失端口默认 443
+                        if ":" not in endpoint:
+                            endpoint = f"{endpoint}:443"
+                        endpoints.append(endpoint)
+                        count += 1
+                log("OPTIMAL API", f"成功从 API 获取到 {count} 个优选端点")
+            else:
+                log("OPTIMAL API", f"API 返回状态码异常: {resp.status_code}")
+        except Exception as e:
+            log("OPTIMAL API", f"拉取优选 API 失败 ({url}): {e}")
+    return endpoints
+
+def get_combined_edge_hosts():
+    """
+    合并静态优选域名与优选 API 端点
+    """
+    # 1. 优先读取 HOSTS_ENTRY 或 EDGE_HOSTS
+    _entry = os.environ.get("HOSTS_ENTRY", "").strip()
+    static_hosts = [e.strip() for e in _entry.split(",") if e.strip()] if _entry else EDGE_HOSTS
+
+    # 2. 拉取优选 API 端点
+    api_hosts = fetch_optimal_api_endpoints(OPTIMAL_API)
+
+    # 3. 合并与去重 (保留原始列表顺序)
+    combined = []
+    seen = set()
+    for h in static_hosts + api_hosts:
+        if h and h not in seen:
+            seen.add(h)
+            combined.append(h)
+
+    log("EDGE POOL", f"汇总入口地址池: 静态域名 {len(static_hosts)} 个, API 获取 {len(api_hosts)} 个, 合并有效入口共 {len(combined)} 个")
+    return combined if combined else EDGE_HOSTS
+
+# ---------------------------------------------------------------------------
 # 筛选 SSTP 节点
 # ---------------------------------------------------------------------------
 @dataclass

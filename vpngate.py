@@ -69,26 +69,35 @@ PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 # 20 个三网优选域名（443）+ 10 个高稳 8443 端口变体；运行前由 Runner 直接做真 CF 探活过滤（零 Worker 额度）
 DEFAULT_EDGE_HOSTS = [
     # 443 优选域名（20 个三网优化核心池）
-    "mfa.gov.ua:443",
-    "saas.sin.fan:443",
-    "store.ubi.com:443",
-    "openai.com:443",
-    "cf.0sm.com:443",
-    "www.shopify.com:443",
-    "cf.877774.xyz:443",
-    "cdns.doon.eu.org:443",
-    "cdn.664667.xyz:443",
-    "www.nexusmods.com:443",
-    "cf.090227.xyz:443",
-    "cloudflare.182682.xyz:443",
-    "cf.licdn.top:443",
-    "freeyx.cloudflare88.eu.org:443",
-    "bestcf.onecf.eu.org:443",
-    "icook.tw:443",
-    "www.visa.com.sg:443",
-    "www.csgo.com:443",
-    "ip.sb:443",
-    "www.cloudflare-cn.com:443",
+    "cf.vvhan.com:443",#DE 联通优选[cf.vvhan.com 163ms]
+    "cnllm.com:443",#DE 联通优选[cnllm.com 163ms]
+    "www.ntu.edu.sg:443",#US 联通优选[www.ntu.edu.sg 170ms]
+    "www.loc.gov:443",#US 联通优选[www.loc.gov 171ms]
+    "w3.org:443",#US 联通优选[w3.org 172ms]
+    "serviceshub.samsclub.com:443",#US 联通优选[serviceshub.samsclub.com 172ms]
+    "www.leics.police.uk:443",#US 联通优选[www.leics.police.uk 176ms]
+    "guide.for.edu.sg:443",#US 联通优选[guide.for.edu.sg 176ms]
+    "cf.xreak.top:443",#US 联通优选[cf.xreak.top 178ms]
+    "store.ubisoft.com:443",#US 联通优选[store.ubisoft.com 179ms]
+    "kniu.cc:443",#DE 联通优选[kniu.cc 179ms]
+    "example.com:443",#US 联通优选[example.com 180ms]
+    "informahealthcare.com:443",#US 联通优选[informahealthcare.com 180ms]
+    "www.sage.com:443",#US 联通优选[www.sage.com 181ms]
+    "smapi.xystem138.com:443",#US 联通优选[smapi.xystem138.com 181ms]
+    "53.fs1.hubspotusercontent-na1.net:443",#US 联通优选[53.fs1.hubspotusercontent-na1.net 182ms]
+    "fbi.gov:443",#US 联通优选[fbi.gov 184ms]
+    "uspto.gov:443",#US 联通优选[uspto.gov 184ms]
+    "my.vultr.com:443",#US 联通优选[my.vultr.com 184ms]
+    "api2-ide.imgnxa.com:443",#US 联通优选[api2-ide.imgnxa.com 185ms]
+    "www.scayle.com:443",#US 联通优选[www.scayle.com 185ms]
+    "garuda-indonesia.com:443",#US 联通优选[garuda-indonesia.com 186ms]
+    "www.giannidelprete.it:443",#US 联通优选[www.giannidelprete.it 186ms]
+    "www.petronaftco.com:443",#US 联通优选[www.petronaftco.com 186ms]
+    "appstorrent.ru:443",#HK 联通优选[appstorrent.ru 186ms]
+    "www.dentoncounty.gov:443",#US 联通优选[www.dentoncounty.gov 186ms]
+    "redis.io:443",#HK 联通优选[redis.io 187ms]
+    "registry.npmjs.org:443",#US 联通优选[registry.npmjs.org 187ms]
+    "rocketreach.co:443",#US 联通优选[rocketreach.co 188ms],
     # 8443 优选域名（与 443 交替分配，降低单端口拥堵与封锁风险）
     "saas.sin.fan:8443",
     "cf.090227.xyz:8443",

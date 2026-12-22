@@ -8,8 +8,10 @@ on:
   # schedule:
   #   - cron: '0 */2 * * *'
   workflow_dispatch:
-    inputs:
-      max_nodes:
+    on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
         description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
         required: false
         default: '150'

@@ -146,6 +146,7 @@
       <button id="refresh">刷新</button>
     </div>
 
+    <div id="refresh-status" class="sub" role="status"></div>
     <div id="list"><div class="empty">加载中…</div></div>
 
     <footer>
@@ -159,7 +160,10 @@
     (function () {
       'use strict';
 
-      var state = { data: null, filter: 'all', keyword: '', timer: null };
+      var state = { data: null, index: null, visible: null, filter: 'all', keyword: '', loading: false };
+      var list = document.getElementById('list');
+      var refresh = document.getElementById('refresh');
+      var refreshStatus = document.getElementById('refresh-status');
 
       function esc(value) {
         return String(value == null ? '' : value)
@@ -233,38 +237,62 @@
           location.origin + location.pathname.replace(/[^/]*$/, '') + 'nodes.txt';
       }
 
-      function nodeMatches(node, country) {
+      // 排序和搜索文本只在数据版本更新时生成，不随每次输入重建。
+      function buildIndex(data) {
+        if (!data.countries || typeof data.countries !== 'object' || Array.isArray(data.countries)) {
+          throw new Error('国家数据格式错误');
+        }
+        var groups = Object.values(data.countries).sort(function (a, b) {
+          return (b.count || 0) - (a.count || 0);
+        });
+        var search = new Map();
+        groups.forEach(function (g) {
+          if (!Array.isArray(g.nodes)) throw new Error('节点数据格式错误');
+          g.nodes.forEach(function (n) {
+            var exit = n.exit || {};
+            search.set(n, [n.host, n.port, g.code, g.name, exit.org, exit.country, exit.city].join(' ').toLowerCase());
+          });
+        });
+        return { groups: groups, search: search };
+      }
+
+      function nodeMatches(node) {
         if (state.filter !== 'all' && node.residential !== state.filter) return false;
-        if (!state.keyword) return true;
-        var text = [
-          node.host, node.port, country.code, country.name,
-          node.exit && node.exit.org, node.exit && node.exit.country,
-          node.exit && node.exit.city
-        ].join(' ').toLowerCase();
-        return text.indexOf(state.keyword) !== -1;
+        return !state.keyword || state.index.search.get(node).indexOf(state.keyword) !== -1;
+      }
+
+      function nodeLink(n) {
+        return 'sstp://vpn:vpn@' + n.host + ':' + n.port;
       }
 
       function render() {
-        var d = state.data;
-        var list = document.getElementById('list');
-        if (!d) return;
-        var groups = Object.keys(d.countries || {}).map(function (key) {
-          return d.countries[key];
-        }).sort(function (a, b) { return (b.count || 0) - (a.count || 0); });
+        if (!state.data) return;
+        var groups = state.index.groups;
+        var visible = groups.map(function (g) { return g.nodes.filter(nodeMatches); });
+        // 同一版本中按节点引用比较，避免等量但不同的结果被误判为相同。
+        if (state.visible && visible.every(function (nodes, i) {
+          var prev = state.visible[i];
+          return nodes.length === prev.length && nodes.every(function (n, j) { return n === prev[j]; });
+        })) return;
 
         var html = '';
         var total = 0;
-        groups.forEach(function (g) {
-          var nodes = (g.nodes || []).filter(function (n) { return nodeMatches(n, g); });
+        groups.forEach(function (g, i) {
+          var nodes = visible[i];
           if (!nodes.length) return;
           total += nodes.length;
+          var residential = 0, datacenter = 0;
+          nodes.forEach(function (n) {
+            if (n.residential === 'residential') residential++;
+            if (n.residential === 'datacenter') datacenter++;
+          });
           var name = g.name || g.code || '未知';
           html += '<section class="country"><div class="country-head">' +
             '<strong>' + esc(name) + '</strong>' +
             '<span class="pill">' + esc(g.code || '??') + '</span>' +
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
-            '<span class="pill res">住宅 ' + esc(g.residential || 0) + '</span>' +
-            '<span class="pill dc">机房 ' + esc(g.datacenter || 0) + '</span>' +
+            '<span class="pill res">住宅 ' + esc(residential) + '</span>' +
+            '<span class="pill dc">机房 ' + esc(datacenter) + '</span>' +
             '</div>';
           nodes.forEach(function (n) {
             var kind = n.residential === 'residential' ? '住宅'
@@ -278,7 +306,7 @@
               '<span class="muted">' + latency + '</span>' +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
-              '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +
+              '<button class="copy" data-link="' + esc(nodeLink(n)) + '">复制</button>' +
               '</div>';
           });
           html += '</section>';
@@ -288,44 +316,61 @@
           html = '<div class="empty">没有匹配的节点</div>';
         }
         list.innerHTML = html;
-
-        list.querySelectorAll('button.copy').forEach(function (btn) {
-          btn.addEventListener('click', function () {
-            copyText(btn.getAttribute('data-link'));
-          });
-        });
-
-        var allLinks = [];
-        groups.forEach(function (g) {
-          (g.nodes || []).forEach(function (n) {
-            allLinks.push('sstp://vpn:vpn@' + n.host + ':' + n.port);
-          });
-        });
-        document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
+        state.visible = visible;
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个可用节点，每 5 分钟自动刷新。';
+          '当前显示 ' + total + ' 个节点；共 ' + state.index.search.size + ' 个可用节点，每 5 分钟自动刷新。';
       }
 
-      function load() {
-        var url = 'data.json?ts=' + Date.now();
-        fetch(url, { cache: 'no-store' })
-          .then(function (res) {
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            return res.json();
-          })
-          .then(function (data) {
-            var same = state.data && state.data.generated_at === data.generated_at;
+      list.addEventListener('click', function (event) {
+        var btn = event.target.closest('button.copy');
+        if (btn) copyText(btn.getAttribute('data-link'));
+      });
+
+      document.getElementById('copy-all').addEventListener('click', function () {
+        if (!state.index) return;
+        // Map 保留分组和节点的插入顺序；“复制全部”不受当前筛选影响。
+        var links = Array.from(state.index.search.keys(), nodeLink);
+        if (links.length) copyText(links.join('\n'));
+        else toast('暂无可复制的链接');
+      });
+
+      async function load(manual) {
+        if (state.loading) return;
+        state.loading = true;
+        refresh.disabled = true;
+        var timeout;
+        try {
+          var options = { cache: 'no-store' };
+          if (typeof AbortController !== 'undefined') {
+            var controller = new AbortController();
+            options.signal = controller.signal;
+            timeout = setTimeout(function () { controller.abort(); }, 30000);
+          }
+          var res = await fetch('data.json?ts=' + Date.now(), options);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          var data = await res.json();
+          if (!state.data || !data.generated_at || data.generated_at !== state.data.generated_at) {
+            state.index = buildIndex(data);
             state.data = data;
-            if (!same) {
-              renderStats();
-              render();
-            }
-          })
-          .catch(function (err) {
-            document.getElementById('list').innerHTML =
-              '<div class="empty">数据加载失败：' + esc(err.message) +
+            state.visible = null;
+            renderStats();
+            render();
+          }
+          refreshStatus.textContent = '';
+          if (manual) toast('已刷新');
+        } catch (err) {
+          var message = err.name === 'AbortError' ? '请求超时' : err.message;
+          if (state.data) {
+            refreshStatus.textContent = '刷新失败，仍显示上次数据：' + message;
+          } else {
+            list.innerHTML = '<div class="empty">数据加载失败：' + esc(message) +
               '<br /><br />若刚部署完成，请等待 1–2 分钟后刷新。</div>';
-          });
+          }
+        } finally {
+          if (timeout != null) clearTimeout(timeout);
+          refresh.disabled = false;
+          state.loading = false;
+        }
       }
 
       document.getElementById('search').addEventListener('input', function (e) {
@@ -344,13 +389,10 @@
         });
       });
 
-      document.getElementById('refresh').addEventListener('click', function () {
-        load();
-        toast('已刷新');
-      });
+      refresh.addEventListener('click', function () { load(true); });
 
       load();
-      state.timer = setInterval(load, 5 * 60 * 1000);
+      setInterval(load, 5 * 60 * 1000);
     })();
   </script>
 </body>
